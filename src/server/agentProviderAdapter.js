@@ -20,6 +20,7 @@ const PROVIDER_MATRIX = {
     reasoningVerifier: 'pro Verifier (Model: "pro", Workspace: "inherit")',
     nativeOrchestrator: 'Orchestrator (Plan→Execute 原生雙階段)',
     directExecutor: 'Fast / Direct 高速直行模式 (平台內建執行模型)',
+    planExitTool: 'exit_plan_mode',
     nativeSwarm: true,
     swarmPolicy: {
       discoveryCommand: 'swarm({action:"models",all:true})',
@@ -37,6 +38,7 @@ const PROVIDER_MATRIX = {
     reasoningVerifier: 'Opus / Thinking Verifier (Reasoning / 深度推理檔位)',
     nativeOrchestrator: 'Claude Plan Mode (Plan→Act)',
     directExecutor: 'Haiku / Sonnet 單線程直行',
+    planExitTool: null,
     subagentMechanism: 'Task Tool / Subagents'
   },
   codex: {
@@ -47,6 +49,7 @@ const PROVIDER_MATRIX = {
     reasoningVerifier: 'Reasoner Verifier (Reasoning / 深度推理檔位)',
     nativeOrchestrator: 'Codex Plan→Act 雙階段',
     directExecutor: 'Codex Fast / Mini 單線程直行',
+    planExitTool: null,
     subagentMechanism: 'Swarm / Handoff Tools'
   },
   copilot: {
@@ -57,6 +60,7 @@ const PROVIDER_MATRIX = {
     reasoningVerifier: 'Copilot Verifier (Reasoning / 深度推理模式)',
     nativeOrchestrator: 'Copilot Plan→Agent 雙階段',
     directExecutor: 'Copilot Fast 單線程直行',
+    planExitTool: null,
     subagentMechanism: 'Agent Mode / Sub-tasks'
   },
   generic: {
@@ -67,6 +71,7 @@ const PROVIDER_MATRIX = {
     reasoningVerifier: 'Verifier Subagent (Reasoning / 深度推理檔位)',
     nativeOrchestrator: 'Native Plan→Execute 原生雙階段模式',
     directExecutor: 'Fast Direct 輕量直行模式',
+    planExitTool: null,
     subagentMechanism: 'Subagent / Worker'
   }
 };
@@ -107,13 +112,29 @@ function resolveProviderByKey(rawKey) {
 }
 
 /**
- * 依據任務屬性與環境變數解析生效的 Agent Provider
- * @param {Object} [task]
+ * 依據任務屬性、執行端環境回退與環境變數解析生效的 Agent Provider
+ * @param {Object|null} [task]
+ * @param {string|null} [fallbackProvider] - 執行端識別（如哨兵 --agent 或 CLI 命令推斷平台）
  * @returns {Object} provider 配置物件
  */
-function resolveProvider(task = null) {
-  const explicit = (task && (task.agentProvider || task.provider || task.assignedAgent || task.assignee)) || process.env.AGENT_PROVIDER || 'antigravity';
-  return resolveProviderByKey(explicit);
+function resolveProvider(task = null, fallbackProvider = null) {
+  const taskExplicit = task && (task.agentProvider || task.provider || task.assignedAgent || task.assignee);
+  const cleanTaskKey = String(taskExplicit || '').trim().toLowerCase();
+
+  if (cleanTaskKey && !GENERIC_PROVIDER_ALIASES.has(cleanTaskKey)) {
+    return resolveProviderByKey(taskExplicit);
+  }
+
+  const cleanFallback = String(fallbackProvider || '').trim().toLowerCase();
+  if (cleanFallback && !GENERIC_PROVIDER_ALIASES.has(cleanFallback)) {
+    return resolveProviderByKey(fallbackProvider);
+  }
+
+  if (cleanTaskKey) {
+    return resolveProviderByKey(taskExplicit);
+  }
+
+  return resolveProviderByKey(process.env.AGENT_PROVIDER || 'antigravity');
 }
 
 function inferModelFamily(modelId) {
@@ -285,15 +306,15 @@ function formatTierStrategy(tier, providerOrName = null, options = null) {
     : (providerOrName && providerOrName.fastExecutor ? providerOrName : resolveProvider());
 
   if (tier === 'micro') {
-    return '• 執行策略 (Tier: micro 原地實作): 由主 Agent 原地直接實作與驗證，不啟動額外附屬代理。';
+    return '• 執行策略 (Tier: micro 原地實作): 由主 Agent 於當前工作階段原地直接實作與驗證，不啟動額外附屬代理。';
   }
 
   if (tier === 'heavy') {
     const swarmSuffix = formatSwarmGuidance(provider, options);
-    return `• 執行策略 (Tier: heavy Planner→Executor 切片): ${provider.nativeOrchestrator} 0 讀碼第 1 步立即交棒內建執行階段 (${provider.directExecutor}) 拆寫 Handoff Contract 逐片實作（大切片優先 Model: "inherit"，備援 ${provider.fastExecutor}）；含 cross-model-review 或 riskDoor one-way 另開 ${provider.reasoningVerifier}${swarmSuffix}`;
+    return `• 執行策略 (Tier: heavy Planner→Executor 切片): 若具雙階段交棒工具則由 ${provider.nativeOrchestrator} 0 讀碼第 1 步立即交棒內建執行階段 (${provider.directExecutor}) 拆寫 Handoff Contract 逐片實作（無交棒工具則直接於當前工作階段拆片實作，嚴禁停等或要求改派；大切片優先 Model: "inherit"，備援 ${provider.fastExecutor}，無子代理工具則原地逐片實作）；含 cross-model-review 或 riskDoor one-way 另開 ${provider.reasoningVerifier}${swarmSuffix}`;
   }
 
-  return `• 執行策略 (Tier: standard Planner→Executor): ${provider.nativeOrchestrator} 0 讀碼第 1 步直接交棒內建執行階段 (${provider.directExecutor}) 實作；直接用 ${provider.directExecutor} 原地切片（免降級）；單階段高階模式寫 Handoff Contract 派單一 ${provider.fastExecutor}，交付須顯性揭露 assumptions/deviations/unverified。`;
+  return `• 執行策略 (Tier: standard Planner→Executor): 若具雙階段交棒工具則由 ${provider.nativeOrchestrator} 0 讀碼第 1 步直接交棒內建執行階段 (${provider.directExecutor}) 實作；無交棒工具或已在一般工作階段則直接用 ${provider.directExecutor} 原地切片（免降級，嚴禁停等或要求改派）；單階段高階模式亦可寫 Handoff Contract 派單一 ${provider.fastExecutor}（無子代理工具則原地實作），交付須顯性揭露 assumptions/deviations/unverified。`;
 }
 
 module.exports = {

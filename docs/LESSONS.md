@@ -9,3 +9,4 @@
 - [2026-11-17] 同 Repo 無 Worktree 平行派工必造成 `HEAD` 與未提交檔案互蓋；開工前須鎖定 `baseBranch`/`baseCommit` 並序列化執行 `Rebase → 重驗 → Merge`。
 - [2026-11-17] 單卡退回或驗證失敗達 2 輪立即熔斷鎖定 `needs_human`，停止哨兵與 CLI 自動喚醒，改由人類排查根因。
 - [2026-11-25] 若任務於主目錄實作或無實體 worktree 目錄，不可保留無效 `workspaceMode: "worktree"`；`/land` 端點須檢查實體 `worktreePath` 存在性，否則自動回退主目錄提交。
+- [2026-11-30] 跨平台開工通用性：exit_plan_mode 與子代理僅於當前工作階段實際具備該工具時啟用；無該工具（如 Copilot 一般 Agent 模式）須自動原地實作，嚴禁寫入 pendingQuestions 或要求改派。

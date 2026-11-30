@@ -39,6 +39,7 @@ function loadAgentProviderAdapter() {
       reasoningVerifier: 'pro Verifier (Model: "pro", Workspace: "inherit")',
       nativeOrchestrator: 'Orchestrator (Plan→Execute 原生雙階段)',
       directExecutor: 'Hydrogen / Fast 直行模式',
+      planExitTool: null,
       subagentMechanism: 'invoke_subagent'
     }),
     formatTierStrategy: (tier) => `• 執行策略 (Tier: ${tier})`
@@ -514,7 +515,7 @@ function determineTaskTier(task) {
 const VERIFY_SKILL_IDS = ['code-review-and-quality', 'cross-model-review', 'write-tests'];
 const IGNORE_SKILL_IDS = ['retrospective-and-learnings', 'git-commit', 'git-workflow-and-versioning', 'dev-server'];
 
-function formatWakeupBrief(task, triggerType = 'WAKEUP_TRIGGERED') {
+function formatWakeupBrief(task, triggerType = 'WAKEUP_TRIGGERED', runtimeAgentOverride = null) {
   let projPath = '';
   let p = null;
   const dataDir = getDataDir();
@@ -540,7 +541,9 @@ function formatWakeupBrief(task, triggerType = 'WAKEUP_TRIGGERED') {
   let verifySkillsText = '';
 
   const tier = determineTaskTier(task);
-  const strategyText = formatTierStrategy(tier, resolveProvider(task));
+  const activeAgent = runtimeAgentOverride !== null ? runtimeAgentOverride : targetAgent;
+  const activeProvider = resolveProvider(task, activeAgent);
+  const strategyText = formatTierStrategy(tier, activeProvider);
   const gitnexusLine = projPath ? formatGitNexusGuidance(projPath) : '';
   const gitnexusText = gitnexusLine ? `\n${gitnexusLine}` : '';
 
@@ -557,7 +560,7 @@ function formatWakeupBrief(task, triggerType = 'WAKEUP_TRIGGERED') {
       if (matched.length > 0) {
         const skillLabel = tier === 'micro'
           ? '【指定專案 Skills (按需載入)】'
-          : '【指定專案 Skills (於執行階段按需載入，Planning 階段禁讀)】';
+          : '【指定專案 Skills (於執行階段按需載入；僅雙階段 Planning 時禁預讀)】';
         prioritySkillText = `\n• ${skillLabel}: ${matched.map(s => `${s.label || s.id} (${s.path || s.id})`).join('、')}`;
       }
     }
@@ -585,9 +588,12 @@ function formatWakeupBrief(task, triggerType = 'WAKEUP_TRIGGERED') {
   const usePlainTerms = sentinelSettings.plainLanguageWithTerms !== false;
   const styleHint = usePlainTerms ? '說明風格：白話解釋搭配專有名詞；' : '';
 
+  const handoffRule = (activeProvider && activeProvider.planExitTool)
+    ? `若具 ${activeProvider.planExitTool} 則 0 讀碼第 1 步交棒，無該工具則直接於當前工作階段實作`
+    : '若處於雙階段規劃模式則 0 讀碼交棒執行，否則直接於當前工作階段實作';
   const ruleText = tier === 'micro'
-    ? `• 執行規範: ${styleHint}依 ${STANDARD_DOC} 3-Phase Gate，以 grep-n 切片最小實作，Phase 3 須過 Pre-Commit 與 harness。`
-    : `• 執行規範: ${styleHint}依 ${STANDARD_DOC} 3-Phase Gate（0 讀碼第 1 步 exit_plan_mode 交棒內建執行、>500 行 grep-n 切片、Phase 3 須過 Pre-Commit 與 harness）。`;
+    ? `• 執行規範: ${styleHint}依 ${STANDARD_DOC} 3-Phase Gate，於當前工作階段以 grep-n 切片最小實作，Phase 3 須過 Pre-Commit 與 harness。`
+    : `• 執行規範: ${styleHint}依 ${STANDARD_DOC} 3-Phase Gate（${handoffRule}，嚴禁因缺少交棒工具停等或要求改派；>500 行 grep-n 切片；Phase 3 須過 Pre-Commit 與 harness）。`;
 
   const isPendingPlanCreation = Boolean(task.requiresConfirmation && (!task.executionPlan || !task.executionPlan.trim()));
   const confirmationText = isPendingPlanCreation
@@ -599,7 +605,7 @@ function formatWakeupBrief(task, triggerType = 'WAKEUP_TRIGGERED') {
   const scopeParts = [];
   if (allowedList.length > 0) scopeParts.push(`允許: ${allowedList.join(', ')}`);
   scopeParts.push(`outOfScope: ${outList.length > 0 ? outList.join(', ') : '未授權跨模組/跨專案檔案'}`);
-  const scopeLine = `• 邊界與 STOP AND ASK: ${scopeParts.join(' | ')}；遇規格疑問或觸及 outOfScope 嚴禁僅在 Chat 停等，須 PUT http://localhost:3030/api/tasks/${task.id} 寫入 pendingQuestions (含 options/recommended) 並重啟背景哨兵待命。`;
+  const scopeLine = `• 邊界與 STOP AND ASK: ${scopeParts.join(' | ')}；僅限業務規格疑問或觸及 outOfScope 時才 PUT http://localhost:3030/api/tasks/${task.id} 寫入 pendingQuestions (含 options/recommended) 並重啟背景哨兵待命（工具差異一律原地降級直行，禁發問或要求改派）。`;
 
   const deliveryText = isPendingPlanCreation
     ? `PUT http://localhost:3030/api/tasks/${task.id} 回寫 executionPlan (維持 in_progress 待確認)，勿實作或推進 review；回寫後隨即重啟背景哨兵待命等待使用者確認。`

@@ -135,9 +135,9 @@ echo "    ✅ AGENTS.md ($AGENTS_LINES 行) 與 CLAUDE.md ($CLAUDE_LINES 行) �
 
 # 8. 檢驗 Skill Router 模式合規門禁（防舊版強制雙階字眼回歸）
 echo "  [8/8] 檢驗 Skill Router 模式合規門禁（防舊版強制雙階字眼回歸）..."
-if grep -rnE "再以 pro 審核把關|再用 pro 審核把關|回寫 tasks\.json 推入 review" "$PROJECT_DIR/src/public/modules/app.js" "$PROJECT_DIR/.github/skills/" > /dev/null 2>&1; then
+if grep -rnE "再以 pro 審核把關|再用 pro 審核把關|回寫 tasks\.json 推入 review|回寫 tasks\.json 推進至 review" "$PROJECT_DIR/src/public/modules/app.js" "$PROJECT_DIR/src/public/modules/utils.js" "$PROJECT_DIR/.github/skills/" > /dev/null 2>&1; then
   echo "❌ 發現舊版強制雙階字眼殘留！必須全面遵循 Skill Router 調度模式："
-  grep -rnE "再以 pro 審核把關|再用 pro 審核把關|回寫 tasks\.json 推入 review" "$PROJECT_DIR/src/public/modules/app.js" "$PROJECT_DIR/.github/skills/"
+  grep -rnE "再以 pro 審核把關|再用 pro 審核把關|回寫 tasks\.json 推入 review|回寫 tasks\.json 推進至 review" "$PROJECT_DIR/src/public/modules/app.js" "$PROJECT_DIR/src/public/modules/utils.js" "$PROJECT_DIR/.github/skills/"
   exit 1
 fi
 echo "    ✅ Skill Router 提示與 Context Engineering 規範無舊版雙階殘留"

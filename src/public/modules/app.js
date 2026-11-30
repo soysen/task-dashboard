@@ -520,37 +520,42 @@ import {
         antigravity: {
           nativeOrchestrator: 'Orchestrator (Plan→Execute 原生雙階段)',
           fastExecutor: 'flash Subagent (Workspace: "inherit")',
-          directExecutor: 'Hydrogen / Fast 直行模式',
+          directExecutor: 'Fast / Direct 高速直行模式',
           verifier: 'pro Verifier (Model: "pro", Workspace: "inherit")',
-          subagentMechanism: 'invoke_subagent'
+          subagentMechanism: 'invoke_subagent',
+          stageRoutingHint: '若當前為 Orchestrator 且具 exit_plan_mode 工具，非需確認任務於 Planning 階段 0 讀碼第 1 步直接交棒內建執行階段（Fast / Direct 直行模式）；若無該工具則直接於當前工作階段實作。'
         },
         claude: {
           nativeOrchestrator: 'Claude Plan Mode (Plan→Act)',
-          fastExecutor: 'Haiku Subagent (claude-3-5-haiku)',
+          fastExecutor: 'Haiku Subagent (Fast / 輕量檔位)',
           directExecutor: 'Haiku / Sonnet 單線程直行',
-          verifier: 'Opus / Thinking Verifier (claude-3-opus)',
-          subagentMechanism: 'Task Tool'
+          verifier: 'Opus / Thinking Verifier (Reasoning / 深度推理檔位)',
+          subagentMechanism: 'Task Tool',
+          stageRoutingHint: '若處於 Claude Plan Mode (Plan→Act)，非需確認任務完成最小規劃即切換執行；若已在一般工作階段則直接實作（無須尋找他平台專屬交棒工具）。'
         },
         codex: {
           nativeOrchestrator: 'Codex Plan→Act 雙階段',
-          fastExecutor: 'Worker Subagent (gpt-4o-mini)',
-          directExecutor: 'Codex Mini 單線程直行',
-          verifier: 'Reasoner Verifier (o1 / o3-mini)',
-          subagentMechanism: 'Swarm / Handoff'
+          fastExecutor: 'Worker Subagent (Fast / Mini 輕量檔位)',
+          directExecutor: 'Codex Fast / Mini 單線程直行',
+          verifier: 'Reasoner Verifier (Reasoning / 深度推理檔位)',
+          subagentMechanism: 'Swarm / Handoff',
+          stageRoutingHint: '若處於雙階段規劃模式，非需確認任務即刻進入執行；若已在一般工作階段則直接實作（無須尋找他平台專屬交棒工具）。'
         },
         copilot: {
           nativeOrchestrator: 'Copilot Plan→Agent 雙階段',
           fastExecutor: 'Copilot Subagent (Fast / Default Agent Mode)',
           directExecutor: 'Copilot Fast 單線程直行',
-          verifier: 'Copilot Verifier (OpenAI o1 Reasoning Mode)',
-          subagentMechanism: 'Agent Mode'
+          verifier: 'Copilot Verifier (Reasoning / 深度推理模式)',
+          subagentMechanism: 'Agent Mode',
+          stageRoutingHint: '若處於 Plan 模式則切換至 Agent 執行；若已在 Copilot Agent / 一般工作階段則直接原地實作與驗證（無須尋找他平台專屬交棒工具）。'
         },
         universal: {
           nativeOrchestrator: 'Native Plan→Execute 原生雙階段模式',
           fastExecutor: 'Executor Subagent (Fast / 輕量檔位)',
           directExecutor: 'Fast Direct 輕量直行模式',
           verifier: 'Verifier Subagent (Reasoning / 深度推理檔位)',
-          subagentMechanism: 'Subagent Tool'
+          subagentMechanism: 'Subagent Tool',
+          stageRoutingHint: '若當前環境具備原生 Plan→Execute 交棒工具（如 exit_plan_mode），非需確認任務 0 讀碼交棒執行；若無該工具或已在一般 Agent 工作階段，直接於當前階段實作。'
         }
       };
       const adapter = targetAdapterMap[currentDesktopAgentTarget] || targetAdapterMap.universal;
@@ -559,7 +564,7 @@ import {
 
 【待命與開工原則】：
 1. 背景執行上述指令；喚醒後依哨兵輸出的【執行策略】、【Code Graph】與【Skills】執行。
-2. 若為 ${adapter.nativeOrchestrator}：非需確認任務，Planning 階段嚴禁讀檔，0 讀碼第 1 步直接 exit_plan_mode 交棒內建執行階段（${adapter.directExecutor}）。
+2. 階段與工具自適應：${adapter.stageRoutingHint}嚴禁因缺少特定平台交棒或子代理工具而停等、發起 pendingQuestions 或要求改派工作階段。
 3. 交付：完成後以結構化 JSON 呼叫 PUT http://localhost:3030/api/tasks/<id> 推進 review（或回寫 executionPlan 進入待確認），隨即重啟背景哨兵待命。`;
 
       const tierFlag = currentDesktopTierFilter === 'fast'
@@ -1627,7 +1632,7 @@ node "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
         return `• [${t.id}] ${projText} ${t.title}\n  專案目錄: ${(proj && proj.path) || t.projectPath || t.project}\n  Harness 指令: ${harnessCmd}\n  需求: ${t.description || '無'}`;
       }).join('\n\n');
 
-      const batchPrompt = `【進行中任務開工 - 3-Phase Gate】\n請依序實作以下任務（Pre-Flight 驗證 ➔ 最小範圍實作補測試 ➔ 收集全量 diff 產出 commitMessage 推入 review）：\n\n${taskSummaries}`;
+      const batchPrompt = `【進行中任務開工 - 3-Phase Gate】\n請依序於當前工作階段實作以下任務（Pre-Flight 驗證 ➔ 最小範圍實作補測試 ➔ 收集全量 diff 產出 commitMessage 並呼叫 PUT http://localhost:3030/api/tasks/<id> 推入 review；不因平台工具差異停等或要求改派）：\n\n${taskSummaries}`;
       navigator.clipboard.writeText(batchPrompt);
 
       showToast(`已複製 ${inProgressTasks.length} 個進行中任務 Harness 派工指令！貼入對話即可立即開工。`);

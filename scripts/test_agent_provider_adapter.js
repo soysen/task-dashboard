@@ -40,6 +40,10 @@ function testAgentProviderAdapter() {
   });
 
   assert(PROVIDER_MATRIX.antigravity.swarmPolicy, 'antigravity 必須具備 swarmPolicy');
+  assert.equal(PROVIDER_MATRIX.antigravity.planExitTool, 'exit_plan_mode', 'antigravity 必須明確宣告 planExitTool 為 exit_plan_mode');
+  ['claude', 'codex', 'copilot', 'generic'].forEach(p => {
+    assert.equal(PROVIDER_MATRIX[p].planExitTool, null, `${p} 的 planExitTool 必須為 null，不可強制綁定 exit_plan_mode`);
+  });
   assert.equal(PROVIDER_MATRIX.antigravity.swarmPolicy.discoveryCommand, 'swarm({action:"models",all:true})');
   assert(PROVIDER_MATRIX.antigravity.swarmPolicy.executorProfile, 'swarmPolicy 必須具備 executorProfile');
   assert(PROVIDER_MATRIX.antigravity.swarmPolicy.reviewerProfile, 'swarmPolicy 必須具備 reviewerProfile');
@@ -68,6 +72,9 @@ function testAgentProviderAdapter() {
   assert.equal(resolveProvider({ assignee: 'Sonnet' }).name, 'claude', 'Sonnet 應映射至 claude');
   assert.equal(resolveProvider({ assignee: 'Opus' }).name, 'claude', 'Opus 應映射至 claude');
   assert.equal(resolveProvider({ assignee: 'GPT-5' }).name, 'codex', 'GPT-5 應映射至 codex');
+  assert.equal(resolveProvider({ assignee: 'All' }, 'copilot').name, 'copilot', '未指定具體平台之 All 任務在傳入 fallbackProvider=copilot 時應解析為 copilot');
+  assert.equal(resolveProvider({}, 'copilot').name, 'copilot', '未指定 agent 之任務在傳入 fallbackProvider=copilot 時應解析為 copilot');
+  assert.equal(resolveProvider({ assignedAgent: 'Claude' }, 'copilot').name, 'claude', '任務顯式指定 Claude 時不得被 fallbackProvider=copilot 覆寫');
 
   const oldEnv = process.env.AGENT_PROVIDER;
   try {
@@ -142,10 +149,15 @@ function testAgentProviderAdapter() {
     });
   });
 
-  // 跨平台隔離：claude / codex / copilot / generic 的 heavy 策略不得包含 swarm({action:"models"
+  // 跨平台隔離：claude / codex / copilot / generic 的 heavy 策略不得包含 swarm({action:"models"，且所有非 Antigravity 平台策略不得要求 exit_plan_mode
   ['claude', 'codex', 'copilot', 'generic'].forEach(p => {
     const heavy = formatTierStrategy('heavy', p);
     assert(!heavy.includes('swarm({action:"models"'), `${p} heavy 策略不得包含 swarm({action:"models"`);
+    ['standard', 'heavy'].forEach(tier => {
+      const strategy = formatTierStrategy(tier, p);
+      assert(!strategy.includes('exit_plan_mode'), `${p} ${tier} 策略不得包含 exit_plan_mode`);
+      assert(strategy.includes('嚴禁停等或要求改派'), `${p} ${tier} 策略必須包含禁止停等或要求改派防護`);
+    });
   });
 
   // 驗證 options.swarmModels 與環境變數動態覆寫
@@ -321,6 +333,19 @@ function testAgentProviderAdapter() {
   assert(heavyBrief.includes('Tier: heavy Planner→Executor'), 'heavyBrief 必須包含 heavy 策略');
   assert(!heavyBrief.includes('免外開'), 'heavyBrief 不得包含免外開 Subagent');
   assert(heavyBrief.split('\n').length <= 15, `heavy 哨兵輸出必須 ≤ 15 行，實際: ${heavyBrief.split('\n').length}`);
+
+  const copilotWakeupTask = {
+    id: 'TASK-269-TEST',
+    title: '快取 5GSA 設定回應',
+    description: '於 init5GSA 取得 response 後進行暫存',
+    assignee: 'All',
+    project: 'task-dashboard'
+  };
+  const copilotBrief = formatWakeupBrief(copilotWakeupTask, 'WAKEUP_IMMEDIATE', 'copilot');
+  assert(!copilotBrief.includes('exit_plan_mode'), 'Copilot 認領通用任務時哨兵簡報絕不可包含 exit_plan_mode');
+  assert(copilotBrief.includes('直接於當前工作階段實作'), 'Copilot 哨兵簡報必須指示無雙階段工具時直接於當前工作階段實作');
+  assert(copilotBrief.includes('禁發問或要求改派') && copilotBrief.includes('嚴禁因缺少交棒工具停等或要求改派'), 'Copilot 哨兵簡報必須禁止因工具差異發問或要求改派');
+  assert(copilotBrief.split('\n').length <= 15, `Copilot 哨兵輸出必須 ≤ 15 行，實際: ${copilotBrief.split('\n').length}`);
 
   console.log('  ✅ determineTaskTier 複雜任務升級為 heavy 與哨兵 Brief 行數/規範驗證通過');
 

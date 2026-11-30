@@ -21,7 +21,7 @@ models-tested: [orchestrator, hydrogen, flash, sonnet, opus]
 2. **[MUST] 檢索上限防止迴圈 (Max 2 Inspections)**：同一檔案相同區塊最多檢索 2 次；確定關鍵邏輯後立即進入實作與測試驗證，嚴防原地循環。
 3. **[MUST] 優先滿足 Feedback**：若任務帶有 `task.feedback`，必須視為最高優先權目標，不因其他上下文干擾而偏離。
 4. **[MUST] SSOT 隔離防污染**：禁止將任何執行時資料寫入專案內 `data/` 範本，避免污染 Git 上下文。
-5. **[MUST] 0 讀碼秒交棒與執行模型調度**：運行於 `Orchestrator` 等原生雙階段模型時，Planning 階段嚴禁呼叫讀檔或搜尋工具（除非 `requiresConfirmation: true`），必須 **0 讀碼第 1 步直接 `exit_plan_mode`** 交由後半場內建執行模型（如 `Hydrogen`）讀檔與實作；直接選用 `Hydrogen` 或需派子代理隔離 `heavy` 切片時優先採用 `Model: "inherit"`（避免降級至 `flash`）；傳統單階段高階模式則以 Handoff Contract 委派單一輕量 Executor 隔離上下文；僅 `riskDoor === "one-way"` 或 `cross-model-review` 另開獨立 Verifier。
+5. **[MUST] 工具自適應交棒與執行模型調度**：僅於當前工作階段實際暴露原生雙階段交棒工具（如 `Orchestrator` 具備 `exit_plan_mode`）時，Planning 階段才嚴禁讀檔並於 **0 讀碼第 1 步直接 `exit_plan_mode`** 交由內建執行模型（如 `Hydrogen`）讀檔實作；若當前環境無該工具（如 VS Code Copilot Agent 模式、單階段工作階段），則視為已處於執行階段，直接按切片原地實作或視需要呼叫平台自有子代理（優先 `Model: "inherit"`），**嚴禁因缺少 `exit_plan_mode` 等特定平台工具而停等、發起 `pendingQuestions` 或要求改派**；僅 `riskDoor === "one-way"` 或 `cross-model-review` 另開獨立 Verifier。
 
 ## 適用時機與豁免規則
 - **適用時機**：探索大型檔案結構、規劃任務執行前置檢閱、遭遇 Token 消耗過大、排查重複呼叫迴圈，或具備 Subagent 環境欲隔離實作與審查負載時。
@@ -52,10 +52,11 @@ models-tested: [orchestrator, hydrogen, flash, sonnet, opus]
 | Context 污染 | 覆寫倉庫範本 `data/tasks.json` | 嚴格鎖定 Single Source of Truth，執行階段只讀寫 Application Support 資料庫 |
 | Commit 漂移 | 歷次 Feedback 導致 Commit 主旨偏離 | Commit 主旨 (subject) 必須鎖定任務原始核心主軸，內文 (body) 綜合實際異動與歷次修正 |
 | 盲目重構 | 擅自更動未指涉的架構模組 | 遵循最小修改範圍原則（Fast-Track），不產生無關副作用 |
+| 跨平台工具差異卡死 | 在 Copilot 等無 `exit_plan_mode` 工作階段停等或要求改派 | 將「無交棒工具」視為已處於執行階段，立即原地依切片實作，禁止為工具差異寫入 `pendingQuestions` |
 
 ## 完成前檢核
 - [ ] 檢索目標檔案前，已先用 `grep -n` 鎖定行號，避免整檔載入。
 - [ ] 相同片段檢索不超過 2 次，避免陷入 Loop。
 - [ ] 保持 Single Source of Truth，未污染倉庫範本。
-- [ ] 已遵循 Orchestrator 前半場 0 讀碼第 1 步 `exit_plan_mode` 交棒，並於後半場 `Hydrogen` 或 `Model: "inherit"` 子代理完成讀檔與實作。
+- [ ] 已遵循工具自適應調度：具備原生交棒工具時 0 讀碼交棒；無該工具之平台直接於當前工作階段原地切片實作，未因工具差異停等或要求改派。
 - [ ] 程式碼修改完成後，已執行 `npm run harness:check` 與 `npm test`。

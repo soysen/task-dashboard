@@ -69,15 +69,15 @@ flowchart TD
 為消除無差別啟動雙 Subagent 所產生的固定外殼稅與重複 Context 負擔，依據任務階層 (`tier`)、單雙向門禁 (`riskDoor`)、目標 AI 平台（Antigravity、Claude Code、OpenAI Codex、VS Code Copilot）以及當前運行的**三態自適應執行模式**進行動態分流：
 
 #### 三態自適應執行模式 (Execution Profiles)
-1. **原生雙階段編排模式 (Native Plan→Execute Orchestrator)**：如 Antigravity `Orchestrator`、Claude Code `Plan Mode`、Copilot/Cursor `Plan→Act`。為防止高階規劃模型消耗額度，**Planning 階段嚴禁預讀任何檔案（含業務碼、`doc/*.md` 與 `SKILL.md`）**，除非任務為待確認 (`requiresConfirmation: true`)，否則須**0 讀碼第 1 步直接 `exit_plan_mode`**，將讀取需求與實作交由後半場的**內建執行模型（如 `Hydrogen`）**完成；僅超大 `heavy` 任務為隔離長 Context 時，才輔以子代理（優先 `Model: "inherit"` 或平台輕量檔位）分擔切片。
-2. **單階段委派模式 (Delegated Subagent)**：傳統單階段高階模型（無原生 Plan→Execute 切換）。主 Agent 撰寫最小 `Handoff Contract`，指派單一輕量執行子代理（`Workspace: "inherit"`）依契約於隔離對話內讀碼與實作。
-3. **輕量高速直行模式 (Direct Fast Executor)**：如 Antigravity `Hydrogen` / `Flash`、Claude `Haiku` 或單行程 CLI 模式。適合直接掛載哨兵接辦任務：`micro` / `standard` 直接原地切片實作與驗證；`heavy` 若需拆片隔離 Context，可派子代理並設定 `Model: "inherit"` 維持同級高速執行。
+1. **原生雙階段編排模式 (Native Plan→Execute Orchestrator)**：如 Antigravity `Orchestrator`、Claude Code `Plan Mode`、Copilot/Cursor `Plan→Act`。為防止高階規劃模型消耗額度，**Planning 階段嚴禁預讀任何檔案（含業務碼、`doc/*.md` 與 `SKILL.md`）**；**`exit_plan_mode` 僅適用於當前環境實際暴露該工具的工作階段（如 Antigravity Orchestrator）**，除非任務為待確認 (`requiresConfirmation: true`)，否則須**0 讀碼第 1 步直接 `exit_plan_mode`**，將讀取需求與實作交由後半場的**內建執行模型（如 `Hydrogen`）**完成；在 VS Code Copilot、Claude Code、Codex 或無交棒工具之單階段工作階段中，當前對話即為執行階段，必須自動降級為原地實作或平台自有子代理，**嚴禁因缺少 `exit_plan_mode` 等特定平台工具而停等、發起 `pendingQuestions` 或要求改派工作階段**；僅超大 `heavy` 任務為隔離長 Context 時，才輔以子代理（優先 `Model: "inherit"` 或平台輕量檔位）分擔切片。
+2. **單階段委派模式 (Delegated Subagent)**：傳統單階段高階模型（無原生 Plan→Execute 切換）。主 Agent 撰寫最小 `Handoff Contract`，指派單一輕量執行子代理（`Workspace: "inherit"`）依契約於隔離對話內讀碼與實作（若當前工作階段無子代理工具，則直接原地切片實作）。
+3. **輕量高速直行模式 (Direct Fast Executor)**：如 Antigravity `Hydrogen` / `Flash`、Copilot Agent Mode、Claude `Haiku` 或單行程 CLI 模式。適合直接掛載哨兵接辦任務：`micro` / `standard` 直接原地切片實作與驗證；`heavy` 若需拆片隔離 Context，可派子代理並設定 `Model: "inherit"`（無子代理工具則原地逐片實作）。
 
 | 階層 (Tier) | 適用場景 / 判定規則 | Phase 1 規劃 | Phase 2 實作 (Executor) | Phase 3 驗收 (Verifier) |
 | :--- | :--- | :--- | :--- | :--- |
 | **`micro`** | 文案錯字、註解微調、格式化、純小範圍樣式，或標註 `tier:micro` | 主 Agent 評估改動範圍 | 主 Agent **原地實作，不啟動 Subagent** | 主 Agent 本地測試 + `harness:check` exit 0 |
-| **`standard`** | 一般功能開發、局部 Bug 修復、單元測試補齊，或推斷不出之預設 | **Orchestrator**：0 讀碼第 1 步 `exit_plan_mode` 交棒；**傳統單階段**：撰寫 `Handoff Contract` | **Orchestrator 後半場 / Hydrogen**：由內建執行階段（`Hydrogen`）先跑 GitNexus（若專案已建置且索引過期則先 `analyze`）再直接切片實作（免降級外開 Subagent）；**傳統單階段**：指派單一輕量 Subagent 依契約實作 | 主 Agent 依驗收標準審查 diff，執行 harness 後送出 payload 推進 review |
-| **`heavy`** | 跨模組重構、資料庫遷移、`riskDoor === "one-way"`、含 `orchestrator`/`cross-model-review` 或 `>=3` 領域技能標籤、或「根據文件規劃/串接 API」 | **Orchestrator**：0 讀碼第 1 步交棒後半場讀取需求、跑 GitNexus 分析並拆解 `Handoff Contract` Slices | **內建執行階段 (`Hydrogen`)** 逐片實作；若切片過大須隔離 Context，優先以 `Model: "inherit"` 子代理（或傳統單階段輕量檔位）分擔 | 主 Agent 審查 diff 並驗收推進 review；若 `riskDoor === "one-way"` 或含 `cross-model-review` 另開獨立 **Reasoning Verifier**（如 Pro、Opus、o1）審核 |
+| **`standard`** | 一般功能開發、局部 Bug 修復、單元測試補齊，或推斷不出之預設 | **具原生交棒工具之 Orchestrator**：0 讀碼第 1 步 `exit_plan_mode` 交棒；**一般工作階段 / 傳統單階段**：直接進入或撰寫 `Handoff Contract` | **內建執行階段 / 一般 Agent 工作階段 (Copilot / Hydrogen 等)**：先跑 GitNexus（若專案已建置且索引過期則先 `analyze`）再直接切片實作（免降級外開 Subagent，無交棒工具嚴禁停等或要求改派）；**傳統單階段**：指派單一輕量 Subagent 依契約實作 | 主 Agent 依驗收標準審查 diff，執行 harness 後送出 payload 推進 review |
+| **`heavy`** | 跨模組重構、資料庫遷移、`riskDoor === "one-way"`、含 `orchestrator`/`cross-model-review` 或 `>=3` 領域技能標籤、或「根據文件規劃/串接 API」 | **具原生交棒工具之 Orchestrator**：0 讀碼第 1 步交棒後半場讀取需求；**其他平台 / 一般工作階段**：直接跑 GitNexus 分析並拆解 `Handoff Contract` Slices | **內建執行階段 / 一般 Agent 工作階段**逐片實作（無交棒工具嚴禁停等或要求改派）；若切片過大須隔離 Context，優先以 `Model: "inherit"` 子代理（或傳統單階段輕量檔位，無子代理工具則原地逐片實作）分擔 | 主 Agent 審查 diff 並驗收推進 review；若 `riskDoor === "one-way"` 或含 `cross-model-review` 另開獨立 **Reasoning Verifier**（如 Pro、Opus、o1）審核 |
 
 - **階層推斷優先序**：
   1. 顯式指定：`task.tier` 為 `micro`、`standard`、`heavy` 之一時直接採用。
@@ -141,7 +141,8 @@ flowchart TD
      - 將執行計劃寫入 `task.executionPlan`。
      - **嚴禁在未填寫執行計劃前跳過規劃**；任務在計劃填妥後方會正式進入「待確認」狀態，並供使用者點擊「確認並執行」。回寫 `executionPlan` 後，Desktop AI 哨兵應立即在背景重啟 `watch-task-gate.js` 待命（待確認期間哨兵不會重複認領），待使用者確認點選後自動喚醒進入 Phase 2 代碼實作。
 7. **執行中互動問答門禁 (Interactive Clarification Gate)**：
-   - 若任務在 `in_progress` 執行中途遇到規格模糊、邊界取捨或 `outOfScope` 確認需求，**嚴禁僅在 Chat 停等**，必須呼叫 `PUT http://localhost:3030/api/tasks/<task_id>` 寫入結構化 `pendingQuestions`（支援 `single` / `multi` / `text` 題型、`options` 與 `recommended` 推薦項），維持 `status: "in_progress"` 並立即重啟背景哨兵待命。
+   - 若任務在 `in_progress` 執行中途遇到**業務需求、規格邊界或 `outOfScope` 授權確認**等模糊事項，**嚴禁僅在 Chat 停等**，必須呼叫 `PUT http://localhost:3030/api/tasks/<task_id>` 寫入結構化 `pendingQuestions`（支援 `single` / `multi` / `text` 題型、`options` 與 `recommended` 推薦項），維持 `status: "in_progress"` 並立即重啟背景哨兵待命。
+   - **禁止工具差異提問**：`pendingQuestions` 嚴格限於業務與規格確認，**嚴禁針對執行環境工具集差異（例如當前工作階段無 `exit_plan_mode` 或子代理工具）發起提問或要求使用者改派工作階段**；缺少特定平台工具時必須自動原地降級直行。
    - 待答期間（`awaitingInput: true`）哨兵保持靜默且禁止推進至 `review`；使用者於 Dashboard 彈窗作答後經 `POST /api/tasks/<task_id>/answer` 寫入 `--- 【執行中問答確認 / 最新需求覆蓋】 ---` 並自動喚醒接續實作。
 
 ### Phase 2: Rule-Compliant Implementation (合規實作)

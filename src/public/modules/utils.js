@@ -123,7 +123,7 @@ import { tasks, projects, settings } from "./state.js";
       }
 
       const negativeGuardrails = `\n【負向守門邊界 (Negative Boundaries / Never Do)】:\n• 嚴禁整檔盲讀與未經 Impact Analysis 任意搜尋取代。\n• 純調查/診斷任務嚴禁變更原始碼；實作僅限任務最小必要範圍，禁止跨專案副作用。`;
-      const subagentNotice = `\n【Subagent 自動調度規範 (Flash 執行 + Pro 審核)】:\n• 條件允許時自動啟用 Subagent (Workspace: "inherit")：先以 flash 執行實作與測試、再以 pro 進行審核把關。`;
+      const subagentNotice = `\n【跨平台執行調度與工具自適應規範】:\n• 依任務複雜度與當前工作階段能力執行：小修改原地直行；若具原生 Plan→Execute 交棒或子代理工具可按需啟用並設 Workspace: "inherit"，若無相關工具或已在一般 Agent 工作階段則直接於當前工作階段切片實作。\n• 嚴禁因缺少特定平台交棒（如 exit_plan_mode）或子代理工具而停等、寫入 pendingQuestions 或要求改派。`;
 
       const prompt = `【任務開工】[${task.id}] ${task.title}
 • 專案: ${projName} (${projPath}) | 驗證: ${harnessCmd} | 資料庫: ${tasksFilePath}
@@ -133,8 +133,8 @@ ${subagentNotice}
 
 【Task Dashboard 3-Phase Gate 平台規範】：
 1. Pre-Flight: 檢閱專案架構文檔並執行 ${harnessCmd}；有 Feedback 優先滿足；若任務勾選需確認後再執行且未具備執行計劃，必須先產出完整執行計劃回寫 executionPlan 供確認；大檔 (>500 行) 禁整檔全覽，一律以 grep-n 定位切片 30-50 行避免 Loop。
-2. Implementation: 遵循目錄規範最小範圍實作並補齊測試，嚴禁跨專案副作用；若中途遇規格模糊或需確認決策，嚴禁僅於對話框等待，請呼叫 PUT /api/tasks/${task.id} 提交 pendingQuestions (附 options/recommended) 並待命。
-3. Review Promotion: 驗證通過後收集全量 diff，依核心主軸產出 commitMessage ({ subject, body })；撰寫標準結構化『任務執行報告 (Task Execution Report)』並恪遵 Chat-Report Symmetry 對齊原則；呼叫 API (PUT /api/tasks/${task.id}) 或回寫 tasks.json 推進至 review (feedback 歸入 description 並清空)。`;
+2. Implementation: 遵循目錄規範最小範圍實作並補齊測試，嚴禁跨專案副作用；僅限業務規格模糊或 outOfScope 確認時，才呼叫 PUT http://localhost:3030/api/tasks/${task.id} 提交 pendingQuestions (附 options/recommended) 並待命（工具差異一律原地直行）。
+3. Review Promotion: 驗證通過後收集全量 diff，依核心主軸產出 commitMessage ({ subject, body })；撰寫標準結構化『任務執行報告 (Task Execution Report)』並恪遵 Chat-Report Symmetry 對齊原則；以結構化 JSON 呼叫 PUT http://localhost:3030/api/tasks/${task.id} 推進至 review (feedback 歸入 description 並清空)。`;
       copyToClipboard(prompt, `已複製【${projName}】Harness 3-Phase 派工指令！`);
     }
 

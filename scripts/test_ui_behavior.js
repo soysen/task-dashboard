@@ -2102,6 +2102,31 @@ assert.strictEqual(mockHtmlElement.style.fontSize, '16px', '尚未載入遠端�
   assert(lucideCreateCount >= 4, '每次切換與渲染應觸發 lucide.createIcons()');
   console.log('  ✅ Task Dashboard 3.0 互動式介面導覽 (helpGuide.js) 結構、綁定與動態切換驗證通過');
 
+  // 驗證開工/待命 Prompt 跨平台通用性與禁止要求改派防護
+  ['claude-3-5-haiku', 'gpt-4o-mini', 'claude-3-opus', 'OpenAI o1 Reasoning Mode'].forEach(legacyModel => {
+    assert(!allUiContent.includes(legacyModel), `前端 UI 不得殘留硬編碼舊模型版號 ${legacyModel}`);
+  });
+  assert(!allUiContent.includes('再以 pro 進行審核把關'), 'utils.js copyPrompt 不得殘留舊版雙階硬編碼字眼');
+  assert(allUiContent.includes('嚴禁因缺少特定平台交棒') && allUiContent.includes('要求改派'), '前端開工/待命 Prompt 必須具備跨平台工具自適應與禁止要求改派防護');
+
+  const appSource = fs.readFileSync(path.join(__dirname, '../src/public/modules/app.js'), 'utf8');
+  const promptFnMatch = appSource.match(/function updateAiPromptDisplay\(\) \{[\s\S]*?\n    \}/);
+  assert(promptFnMatch, 'app.js 必須包含 updateAiPromptDisplay 函式');
+  const aiPromptEl = { innerText: '' };
+  const promptCtx = vm.createContext({
+    settings: {},
+    currentDesktopAgentTarget: 'copilot',
+    currentDesktopTierFilter: 'all',
+    document: {
+      getElementById: (id) => (id === 'aiPromptTextDisplay' ? aiPromptEl : null)
+    }
+  });
+  vm.runInContext(promptFnMatch[0], promptCtx);
+  const copilotPromptOut = promptCtx.updateAiPromptDisplay();
+  assert(!copilotPromptOut.includes('exit_plan_mode'), 'Copilot 待命 Prompt 不得強制要求呼叫 exit_plan_mode');
+  assert(copilotPromptOut.includes('直接原地實作與驗證') && copilotPromptOut.includes('要求改派'), 'Copilot 待命 Prompt 必須指引直接原地實作並禁止要求改派');
+  console.log('  ✅ 跨平台開工/待命 Prompt 通用性與 Copilot 無 exit_plan_mode 防護測試通過');
+
   console.log('🎉 所有前端核心互動邏輯與防禦機制測試通過！\n');
 })().catch(err => {
   console.error(err);
