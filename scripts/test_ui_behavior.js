@@ -1364,8 +1364,8 @@ assert.strictEqual(mockHtmlElement.style.fontSize, '16px', '尚未載入遠端�
     'branchNavigator.js 必須將 pushTaskBranchFromCard 與 openCreatePrForTask 綁定至 window'
   );
   assert(
-    branchNavSource.includes('z-[65]'),
-    '#createPrModal 必須使用 z-[65] 以確保在 #taskModal (z-50) 上方顯示'
+    branchNavSource.includes('z-[85]'),
+    '#createPrModal 必須使用 z-[85] 以確保在 #taskModal (z-[70]) 上方顯示'
   );
   assert(
     kanbanSrc237.includes("pushTaskBranchFromCard('${t.id}', event)") &&
@@ -2126,6 +2126,219 @@ assert.strictEqual(mockHtmlElement.style.fontSize, '16px', '尚未載入遠端�
   assert(!copilotPromptOut.includes('exit_plan_mode'), 'Copilot 待命 Prompt 不得強制要求呼叫 exit_plan_mode');
   assert(copilotPromptOut.includes('直接原地實作與驗證') && copilotPromptOut.includes('要求改派'), 'Copilot 待命 Prompt 必須指引直接原地實作並禁止要求改派');
   console.log('  ✅ 跨平台開工/待命 Prompt 通用性與 Copilot 無 exit_plan_mode 防護測試通過');
+
+  // === TASK-278: Modal 層級與 Esc 退棧、表單新建分支防呆與自動 checkout ===
+  {
+  const branchNavPath = path.join(__dirname, '../src/public/modules/branchNavigator.js');
+  const branchNavSource = fs.readFileSync(branchNavPath, 'utf8');
+  assert(htmlContent.includes('id="taskModal" class="fixed inset-0 bg-slate-950/80 backdrop-blur-md z-[70]'), '#taskModal 層級應為 z-[70]');
+  assert(branchNavSource.includes('modalEl.id = "mergeBranchModal";\n  modalEl.className = "fixed inset-0 z-[85]'), '#mergeBranchModal 層級應提升為 z-[85]');
+  assert(branchNavSource.includes('modalEl.id = "gitSyncConflictModal";\n  modalEl.className = "fixed inset-0 z-[85]'), '#gitSyncConflictModal 層級應提升為 z-[85]');
+  assert(branchNavSource.includes('modalEl.id = "createPrModal";\n  modalEl.className = "fixed inset-0 z-[85]'), '#createPrModal 層級應提升為 z-[85]');
+
+  const kanbanSource = fs.readFileSync(path.join(__dirname, '../src/public/modules/kanban.js'), 'utf8');
+  const escStart = kanbanSource.indexOf("if (e.key === 'Escape') {");
+  const escEnd = kanbanSource.indexOf('// 2. 判斷是否有 Task Modal 開啟中', escStart);
+  assert(escStart !== -1 && escEnd !== -1, 'kanban.js 必須包含 Escape 退棧處理區塊');
+  const escSnippet = kanbanSource.slice(escStart, escEnd);
+
+  const openModalIds = new Set([
+    'createBranchPopover',
+    'commitModal',
+    'createPrModal',
+    'mergeBranchModal',
+    'gitSyncConflictModal',
+    'taskActionConfirmModal',
+    'taskModal'
+  ]);
+  const closedOrder = [];
+  const makeCloseSpy = (id) => () => { openModalIds.delete(id); closedOrder.push(id); };
+  const escCtx = vm.createContext({
+    e: { key: 'Escape' },
+    document: {
+      getElementById: (id) => (openModalIds.has(id) ? { classList: { contains: () => false }, remove: makeCloseSpy(id) } : null)
+    },
+    window: {
+      closeCreateBranchPopover: makeCloseSpy('createBranchPopover'),
+      closeCreatePrModal: makeCloseSpy('createPrModal'),
+      closeMergeBranchModal: makeCloseSpy('mergeBranchModal'),
+      closeGitSyncModal: makeCloseSpy('gitSyncConflictModal')
+    },
+    closeCommitModal: makeCloseSpy('commitModal'),
+    closeTaskActionConfirmModal: makeCloseSpy('taskActionConfirmModal'),
+    closeModal: makeCloseSpy('taskModal'),
+    closeSettingsModal: () => {},
+    closeProjectModal: () => {},
+    closeHelpModal: () => {},
+    closeArchiveModal: () => {},
+    closeSidebar: () => {},
+    closeEnginePopover: () => {}
+  });
+  for (let i = 0; i < 7; i += 1) {
+    vm.runInContext(`(() => { ${escSnippet} })()`, escCtx);
+  }
+  assert.deepStrictEqual(
+    closedOrder,
+    ['createBranchPopover', 'commitModal', 'createPrModal', 'mergeBranchModal', 'gitSyncConflictModal', 'taskActionConfirmModal', 'taskModal'],
+    'Esc 退棧必須嚴格依 z-index 由高至低關閉彈窗，開啟 #createPrModal 時不可誤關底層 #taskModal'
+  );
+
+  // 驗證 index.html Enter 防呆與提示文案
+  assert(
+    htmlContent.includes('id="formQuickBranchName"') &&
+    htmlContent.includes("if(event.key==='Enter'){event.preventDefault();quickCreateBranchInline();}"),
+    '#formQuickBranchName 必須綁定 Enter 防誤送出表單並改呼叫 quickCreateBranchInline()'
+  );
+  assert(
+    htmlContent.includes('或在儲存任務時自動建立'),
+    '#formQuickBranchBox 提示文案必須說明可直接在儲存任務時自動建立'
+  );
+
+  const modalEditorSource = fs.readFileSync(path.join(__dirname, '../src/public/modules/modalFormEditor.js'), 'utf8');
+  const modalSource = fs.readFileSync(path.join(__dirname, '../src/public/modules/modal.js'), 'utf8');
+  assert(modalEditorSource.includes('window.quickCreateBranchInline = quickCreateBranchInline;'), 'modalFormEditor.js 必須掛載 window.quickCreateBranchInline');
+  assert(modalSource.includes('window.quickCreateBranchInline = quickCreateBranchInline;'), 'modal.js 必須掛載 window.quickCreateBranchInline');
+
+  const quickBranchFnMatch = modalEditorSource.match(/async function quickCreateBranchInline\(options = \{\}\) \{[\s\S]*?\n    \}/);
+  assert(quickBranchFnMatch, 'modalFormEditor.js 必須包含 quickCreateBranchInline(options = {})');
+
+  let quickFetchBodies = [];
+  let quickFetchOk = true;
+  let quickFetchError = '分支已存在';
+  let quickSidebarRefreshed = 0;
+  let quickHeaderRefreshed = 0;
+  let quickToasts = [];
+  let quickWorkspaceMode = 'in_place';
+  let quickDirty = false;
+  let quickInputVal = 'feat/auto-co';
+
+  const quickCtx = vm.createContext({
+    projectBranchesMap: {
+      'proj-278': { isMainWorkspaceDirty: false }
+    },
+    setProjectBranchesMap: (next) => { quickCtx.projectBranchesMap = next; },
+    onFormProjectChangeLoadBranches: async () => {},
+    toggleQuickBranchBox: () => {},
+    showToast: (msg) => quickToasts.push(msg),
+    document: {
+      getElementById: (id) => {
+        if (id === 'formProject') return { value: 'proj-278' };
+        if (id === 'formQuickBranchName') return { get value() { return quickInputVal; }, set value(v) { quickInputVal = v; }, focus: () => {} };
+        if (id === 'formQuickBranchFrom') return { value: 'main' };
+        if (id === 'formWorkspaceMode') return { value: quickWorkspaceMode };
+        return null;
+      }
+    },
+    window: {
+      renderSidebarProjects: () => { quickSidebarRefreshed += 1; },
+      renderContextualHeaderActions: () => { quickHeaderRefreshed += 1; }
+    },
+    fetch: async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      quickFetchBodies.push(body);
+      if (!quickFetchOk) {
+        return { ok: false, json: async () => ({ error: quickFetchError }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          branch: body.branchName,
+          fromBranch: body.fromBranch || 'main',
+          checkout: Boolean(body.checkout),
+          branchInfo: { isMainWorkspaceDirty: quickDirty, currentCheckoutBranch: body.checkout ? body.branchName : 'main' }
+        })
+      };
+    }
+  });
+  vm.runInContext(quickBranchFnMatch[0], quickCtx);
+
+  // (1) in_place + 乾淨工作區 -> checkout: true + 刷新側邊欄與標題
+  const resClean = await quickCtx.quickCreateBranchInline();
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(resClean)), { success: true, branch: 'feat/auto-co', checkedOut: true });
+  assert.strictEqual(quickFetchBodies[0].checkout, true, 'in_place 且工作區乾淨時應帶入 checkout: true');
+  assert.strictEqual(quickSidebarRefreshed, 1);
+  assert.strictEqual(quickHeaderRefreshed, 1);
+
+  // (2) branch_stream + 髒工作區 -> checkout: false + toast 提示
+  quickWorkspaceMode = 'branch_stream';
+  quickDirty = true;
+  quickCtx.projectBranchesMap['proj-278'] = { isMainWorkspaceDirty: true };
+  quickInputVal = 'feat/dirty-stay';
+  const resDirty = await quickCtx.quickCreateBranchInline();
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(resDirty)), { success: true, branch: 'feat/dirty-stay', checkedOut: false });
+  assert.strictEqual(quickFetchBodies[1].checkout, false, '工作區有未提交異動時應維持 checkout: false');
+  assert(quickToasts.some(t => t.includes('未提交')), '髒工作區未切換應以 toast 提示原因');
+
+  // (3) 建立失敗 -> 回傳 { success: false, error }
+  quickFetchOk = false;
+  quickInputVal = 'feat/dup';
+  const resErr = await quickCtx.quickCreateBranchInline();
+  assert.strictEqual(resErr.success, false);
+  assert.strictEqual(resErr.error, '分支已存在');
+
+  // 驗證 modal.js saveTask() 漏按「建立並選用」時自動建立，失敗則中止送出
+  const saveTaskMatch = modalSource.match(/async function saveTask\(e\) \{[\s\S]*?\n    \}/);
+  assert(saveTaskMatch, 'modal.js 必須包含 saveTask(e)');
+  let savedPayloads = [];
+  let quickBoxVisible = true;
+  let pendingQuickName = 'feat/forgot-btn';
+  let quickCreateMockResult = { success: false, error: '分支名稱無效' };
+  let targetSelectValue = 'main';
+
+  const saveCtx = vm.createContext({
+    currentTaskDependencies: [],
+    currentModalEditingTask: null,
+    withButtonLoading: async (_btn, _txt, fn) => await fn(),
+    quickCreateBranchInline: async () => {
+      if (quickCreateMockResult.success) {
+        targetSelectValue = quickCreateMockResult.branch;
+        pendingQuickName = '';
+        quickBoxVisible = false;
+      }
+      return quickCreateMockResult;
+    },
+    closeModal: () => {},
+    loadData: async () => {},
+    showToast: () => {},
+    console,
+    document: {
+      getElementById: (id) => {
+        if (id === 'formQuickBranchBox') return { classList: { contains: (c) => c === 'hidden' && !quickBoxVisible } };
+        if (id === 'formQuickBranchName') return { value: pendingQuickName };
+        if (id === 'formTaskId') return { value: '' };
+        if (id === 'formTitle') return { value: 'Auto create branch task' };
+        if (id === 'formProject') return { value: 'proj-278' };
+        if (id === 'formPriority') return { value: 'medium' };
+        if (id === 'formStatus') return { value: 'backlog' };
+        if (id === 'formAssignee') return { value: 'Antigravity' };
+        if (id === 'formTags') return { value: '' };
+        if (id === 'formDescription') return { value: 'desc' };
+        if (id === 'formFeedback') return { value: '' };
+        if (id === 'formConversationId') return { value: '' };
+        if (id === 'formRequiresConfirmation') return { checked: false };
+        if (id === 'formExecutionPlan') return { value: '' };
+        if (id === 'formTargetBranch') return { value: targetSelectValue };
+        if (id === 'formWorkspaceMode') return { value: 'branch_stream' };
+        return { disabled: false, classList: { add: () => {}, remove: () => {} } };
+      }
+    },
+    fetch: async (_url, opts) => {
+      savedPayloads.push(JSON.parse(opts.body));
+      return { ok: true, json: async () => ({ id: 'TASK-999' }) };
+    }
+  });
+  vm.runInContext(saveTaskMatch[0], saveCtx);
+
+  await saveCtx.saveTask({ preventDefault: () => {} });
+  assert.strictEqual(savedPayloads.length, 0, 'quickCreateBranchInline 失敗時 saveTask 必須中止送出，不得回退舊分支建立任務');
+
+  quickCreateMockResult = { success: true, branch: 'feat/forgot-btn', checkedOut: true };
+  await saveCtx.saveTask({ preventDefault: () => {} });
+  assert.strictEqual(savedPayloads.length, 1, 'quickCreateBranchInline 成功後 saveTask 應繼續送出');
+  assert.strictEqual(savedPayloads[0].targetBranch, 'feat/forgot-btn');
+  assert.strictEqual(savedPayloads[0].baseBranch, 'feat/forgot-btn');
+  console.log('  ✅ TASK-278 Modal 層級、Esc 退棧與表單新建分支防呆測試通過');
+  }
 
   console.log('🎉 所有前端核心互動邏輯與防禦機制測試通過！\n');
 })().catch(err => {

@@ -445,7 +445,7 @@ function openMergeBranchModal(projectId, sourceBranch, targetBranch) {
 
   const modalEl = document.createElement("div");
   modalEl.id = "mergeBranchModal";
-  modalEl.className = "fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4";
+  modalEl.className = "fixed inset-0 z-[85] flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4";
   modalEl.innerHTML = `
     <div class="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden text-slate-800 dark:text-slate-100">
       <div class="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
@@ -657,7 +657,7 @@ function openGitSyncModal(config = {}) {
 
   const modalEl = document.createElement("div");
   modalEl.id = "gitSyncConflictModal";
-  modalEl.className = "fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4";
+  modalEl.className = "fixed inset-0 z-[85] flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4";
   modalEl.innerHTML = `
     <div class="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden text-slate-800 dark:text-slate-100">
       <div class="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
@@ -886,7 +886,7 @@ function openCreatePrModal(projectId, sourceBranch, targetBranch, options = {}) 
 
   const modalEl = document.createElement("div");
   modalEl.id = "createPrModal";
-  modalEl.className = "fixed inset-0 z-[65] flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4";
+  modalEl.className = "fixed inset-0 z-[85] flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4";
   modalEl.innerHTML = `
     <div class="w-full max-w-lg rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden text-slate-800 dark:text-slate-100" onclick="event.stopPropagation()">
       <div class="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">

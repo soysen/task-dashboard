@@ -647,11 +647,11 @@
                     </select>
                     <div id="formQuickBranchBox" class="hidden mt-2 p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800/80 space-y-2">
                       <p class="text-[11px] text-slate-600 dark:text-slate-300">
-                        直接從 <span id="formQuickBranchFromLabel" class="font-mono font-semibold text-indigo-600 dark:text-indigo-300">main</span> 開新分支，不會影響目前修改中的檔案
+                        直接從 <span id="formQuickBranchFromLabel" class="font-mono font-semibold text-indigo-600 dark:text-indigo-300">main</span> 開新分支，不會影響目前修改中的檔案；可直接點「建立並選用」，或在儲存任務時自動建立
                       </p>
                       <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
                         <select id="formQuickBranchFrom" onchange="document.getElementById('formQuickBranchFromLabel').innerText = this.value || 'main'" class="h-8 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2 text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none"></select>
-                        <input type="text" id="formQuickBranchName" placeholder="輸入新分支名稱 (如 feat/abc)" class="h-8 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:border-indigo-500">
+                        <input type="text" id="formQuickBranchName" onkeydown="if(event.key==='Enter'){event.preventDefault();quickCreateBranchInline();}" placeholder="輸入新分支名稱 (如 feat/abc)" class="h-8 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:border-indigo-500">
                       </div>
                       <div class="flex items-center justify-end gap-1.5">
                         <button type="button" onclick="toggleQuickBranchBox(false)" class="px-2.5 py-1 rounded-md text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer">取消</button>

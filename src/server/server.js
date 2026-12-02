@@ -51,6 +51,7 @@ const {
   getGitBranchInfo,
   getProjectBranches,
   createProjectBranch,
+  checkoutProjectBranch,
   clearProjectBranchCache,
   withRepoMergeLock,
   createTaskWorktree,
@@ -188,14 +189,51 @@ function prepareTaskWorkspaceOnStart(projPath, task, allTasks = []) {
 
   task.queueState = null;
   if (isGitRepo) {
-    if (!task.baseBranch && (resolvedTargetBranch || branchInfo.branch)) {
-      task.baseBranch = resolvedTargetBranch || branchInfo.branch;
+    let activeBranchInfo = branchInfo;
+    let switchedBranch = false;
+    if (resolvedTargetBranch && activeBranchInfo.branch && activeBranchInfo.branch !== resolvedTargetBranch) {
+      try {
+        const checkoutRes = checkoutProjectBranch(cleanRepo, resolvedTargetBranch);
+        if (checkoutRes && checkoutRes.switched) {
+          activeBranchInfo = getGitBranchInfo(cleanRepo);
+          switchedBranch = true;
+          delete task.branchSwitchWarning;
+        } else if (checkoutRes && checkoutRes.dirty) {
+          const currentBranch = checkoutRes.currentBranch || activeBranchInfo.branch;
+          const dirtyCount = Array.isArray(checkoutRes.dirtyFiles) ? checkoutRes.dirtyFiles.length : 1;
+          const reason = `工作區有 ${dirtyCount} 個未提交異動，無法自動切換至 ${resolvedTargetBranch}`;
+          task.branchSwitchWarning = {
+            currentBranch,
+            targetBranch: resolvedTargetBranch,
+            reason
+          };
+          console.warn(`⚠️ [prepareTaskWorkspaceOnStart] ${task.id} 無法切換至目標分支 ${resolvedTargetBranch}（目前停留在 ${currentBranch}）：${reason}`);
+        } else if (checkoutRes && checkoutRes.alreadyOnBranch) {
+          delete task.branchSwitchWarning;
+        }
+      } catch (err) {
+        const reason = err && err.message ? err.message : '切換分支失敗';
+        task.branchSwitchWarning = {
+          currentBranch: activeBranchInfo.branch || '',
+          targetBranch: resolvedTargetBranch,
+          reason
+        };
+        console.warn(`⚠️ [prepareTaskWorkspaceOnStart] ${task.id} 切換至分支 ${resolvedTargetBranch} 失敗（目前停留在 ${activeBranchInfo.branch || 'unknown'}）：${reason}`);
+      }
+    } else {
+      delete task.branchSwitchWarning;
+    }
+
+    if (!task.baseBranch && (resolvedTargetBranch || activeBranchInfo.branch)) {
+      task.baseBranch = resolvedTargetBranch || activeBranchInfo.branch;
     }
     if (!task.targetBranch && task.baseBranch) {
       task.targetBranch = task.baseBranch;
     }
-    if (!task.baseCommit) {
-      const refToVerify = task.baseBranch || branchInfo.branch;
+    if (switchedBranch || !task.baseCommit) {
+      const refToVerify = switchedBranch
+        ? resolvedTargetBranch
+        : (task.baseBranch || activeBranchInfo.branch);
       if (refToVerify) {
         try {
           task.baseCommit = execFileSync('git', ['-C', cleanRepo, 'rev-parse', '--verify', refToVerify], {
@@ -203,10 +241,10 @@ function prepareTaskWorkspaceOnStart(projPath, task, allTasks = []) {
             timeout: 5000
           }).trim();
         } catch (e) {
-          task.baseCommit = branchInfo.commit || '';
+          task.baseCommit = activeBranchInfo.commit || '';
         }
       } else {
-        task.baseCommit = branchInfo.commit || '';
+        task.baseCommit = activeBranchInfo.commit || '';
       }
     }
   }

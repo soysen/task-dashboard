@@ -1606,6 +1606,18 @@ import { initReviewLandPanel } from "./reviewLandStudio.js";
       otherButtons.forEach(b => { b.disabled = true; b.classList.add('opacity-50', 'pointer-events-none'); });
 
       await withButtonLoading(btnSubmit, '儲存中...', async () => {
+        const quickBranchBox = document.getElementById('formQuickBranchBox');
+        const quickBranchInput = document.getElementById('formQuickBranchName');
+        const pendingBranchName = (quickBranchInput?.value || '').trim();
+        let createdQuickBranch = '';
+        if (quickBranchBox && !quickBranchBox.classList.contains('hidden') && pendingBranchName) {
+          const branchResult = await quickCreateBranchInline();
+          if (!branchResult || !branchResult.success) {
+            return;
+          }
+          createdQuickBranch = String(branchResult.branch || '').trim();
+        }
+
         const id = document.getElementById('formTaskId').value;
         const title = document.getElementById('formTitle').value.trim();
         const project = document.getElementById('formProject').value.trim();
@@ -1618,7 +1630,7 @@ import { initReviewLandPanel } from "./reviewLandStudio.js";
         const conversationId = (document.getElementById('formConversationId')?.value || '').trim();
         const requiresConfirmation = !!document.getElementById('formRequiresConfirmation')?.checked;
         const executionPlan = (document.getElementById('formExecutionPlan')?.value || '').trim();
-        const targetBranch = (document.getElementById('formTargetBranch')?.value || '').trim();
+        const targetBranch = createdQuickBranch || (document.getElementById('formTargetBranch')?.value || '').trim();
         const workspaceMode = (document.getElementById('formWorkspaceMode')?.value || 'worktree').trim() || 'worktree';
 
         const taskData = {

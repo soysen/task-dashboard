@@ -515,17 +515,53 @@ import {
 
     // 全域鍵盤操作與快捷鍵監聽器
     window.addEventListener('keydown', (e) => {
-      // 1. Esc 依彈窗層級（Modal Stack）由上至下依序退棧關閉
+      // 1. Esc 依彈窗層級（Modal Stack）由高至低依序退棧關閉
+      //    z-[95] createBranchPopover -> z-[90] commitModal -> z-[85] createPrModal / mergeBranchModal / gitSyncConflictModal
+      //    -> z-[80] taskActionConfirmModal -> z-[70] taskModal -> 其它一般彈窗
       if (e.key === 'Escape') {
-        const taskActionConfirmModal = document.getElementById('taskActionConfirmModal');
-        if (taskActionConfirmModal && !taskActionConfirmModal.classList.contains('hidden')) {
-          if (typeof closeTaskActionConfirmModal === 'function') closeTaskActionConfirmModal();
+        const createBranchPopover = document.getElementById('createBranchPopover');
+        if (createBranchPopover && !createBranchPopover.classList.contains('hidden')) {
+          if (typeof closeCreateBranchPopover === 'function') closeCreateBranchPopover();
+          else if (typeof window.closeCreateBranchPopover === 'function') window.closeCreateBranchPopover();
+          else createBranchPopover.remove();
           return;
         }
 
         const commitModal = document.getElementById('commitModal');
         if (commitModal && !commitModal.classList.contains('hidden')) {
           if (typeof closeCommitModal === 'function') closeCommitModal();
+          else if (typeof window.closeCommitModal === 'function') window.closeCommitModal();
+          return;
+        }
+
+        const createPrModal = document.getElementById('createPrModal');
+        if (createPrModal && !createPrModal.classList.contains('hidden')) {
+          if (typeof closeCreatePrModal === 'function') closeCreatePrModal();
+          else if (typeof window.closeCreatePrModal === 'function') window.closeCreatePrModal();
+          else createPrModal.remove();
+          return;
+        }
+
+        const mergeBranchModal = document.getElementById('mergeBranchModal');
+        if (mergeBranchModal && !mergeBranchModal.classList.contains('hidden')) {
+          if (typeof closeMergeBranchModal === 'function') closeMergeBranchModal();
+          else if (typeof window.closeMergeBranchModal === 'function') window.closeMergeBranchModal();
+          else mergeBranchModal.remove();
+          return;
+        }
+
+        const gitSyncConflictModal = document.getElementById('gitSyncConflictModal');
+        if (gitSyncConflictModal && !gitSyncConflictModal.classList.contains('hidden')) {
+          if (typeof closeGitSyncModal === 'function') closeGitSyncModal();
+          else if (typeof window.closeGitSyncModal === 'function') window.closeGitSyncModal();
+          else gitSyncConflictModal.remove();
+          return;
+        }
+
+        const taskActionConfirmModal = document.getElementById('taskActionConfirmModal');
+        if (taskActionConfirmModal && !taskActionConfirmModal.classList.contains('hidden')) {
+          if (typeof closeTaskActionConfirmModal === 'function') closeTaskActionConfirmModal();
+          else if (typeof window.closeTaskActionConfirmModal === 'function') window.closeTaskActionConfirmModal();
           return;
         }
 

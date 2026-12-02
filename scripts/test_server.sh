@@ -2521,6 +2521,177 @@ const { execFileSync } = require("child_process");
 })();
 ' "$TEST_PORT"
 
+echo "  [8.10/9] 測試 TASK-278 安全切換分支、開工切換與哨兵喚醒目標分支提示 ..."
+TEST_PORT=$TEST_PORT PROJECT_DIR="$PROJECT_DIR" node -e '
+const assert = require("assert");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { execFileSync } = require("child_process");
+
+const projectDir = process.env.PROJECT_DIR;
+const { checkoutProjectBranch } = require(path.join(projectDir, "src/server/services/gitService"));
+
+(async () => {
+  const base = "http://127.0.0.1:" + (process.env.TEST_PORT || "3039");
+  const tempRepo = fs.mkdtempSync(path.join(os.tmpdir(), "td-task278-repo-"));
+  const tempWatchDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "td-task278-watch-"));
+  const projId = "test-task278-proj-" + Date.now();
+  const createdTaskIds = [];
+  const prevWatchDataDir = process.env.TASK_DASHBOARD_DATA_DIR;
+
+  try {
+    execFileSync("git", ["-C", tempRepo, "init", "-b", "main"], { stdio: "ignore" });
+    execFileSync("git", ["-C", tempRepo, "config", "user.email", "test@example.com"], { stdio: "ignore" });
+    execFileSync("git", ["-C", tempRepo, "config", "user.name", "Test Runner"], { stdio: "ignore" });
+    fs.writeFileSync(path.join(tempRepo, "app.txt"), "v1 on main\n", "utf8");
+    execFileSync("git", ["-C", tempRepo, "add", "."], { stdio: "ignore" });
+    execFileSync("git", ["-C", tempRepo, "commit", "-m", "init main"], { stdio: "ignore" });
+
+    execFileSync("git", ["-C", tempRepo, "checkout", "-b", "feat/target-stream"], { stdio: "ignore" });
+    fs.writeFileSync(path.join(tempRepo, "feature.txt"), "stream branch\n", "utf8");
+    execFileSync("git", ["-C", tempRepo, "add", "."], { stdio: "ignore" });
+    execFileSync("git", ["-C", tempRepo, "commit", "-m", "feat commit"], { stdio: "ignore" });
+    const featHeadSha = execFileSync("git", ["-C", tempRepo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    execFileSync("git", ["-C", tempRepo, "checkout", "main"], { stdio: "ignore" });
+
+    // A. checkoutProjectBranch 單元驗證（同分支 / 乾淨切換 / 髒工作區中止）
+    const sameRes = checkoutProjectBranch(tempRepo, "main");
+    assert.strictEqual(sameRes.switched, false);
+    assert.strictEqual(sameRes.alreadyOnBranch, true);
+
+    const switchRes = checkoutProjectBranch(tempRepo, "feat/target-stream");
+    assert.strictEqual(switchRes.switched, true);
+    assert.strictEqual(switchRes.previousBranch, "main");
+    assert.strictEqual(switchRes.branch, "feat/target-stream");
+    assert.strictEqual(execFileSync("git", ["-C", tempRepo, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).trim(), "feat/target-stream");
+
+    fs.writeFileSync(path.join(tempRepo, "app.txt"), "dirty local edit\n", "utf8");
+    const dirtyAbort = checkoutProjectBranch(tempRepo, "main");
+    assert.strictEqual(dirtyAbort.switched, false);
+    assert.strictEqual(dirtyAbort.dirty, true);
+    assert.strictEqual(dirtyAbort.currentBranch, "feat/target-stream");
+    assert.strictEqual(dirtyAbort.targetBranch, "main");
+    assert(Array.isArray(dirtyAbort.dirtyFiles) && dirtyAbort.dirtyFiles.length >= 1);
+    assert.strictEqual(execFileSync("git", ["-C", tempRepo, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).trim(), "feat/target-stream");
+    assert.strictEqual(fs.readFileSync(path.join(tempRepo, "app.txt"), "utf8"), "dirty local edit\n", "髒工作區切分支中止不得覆寫檔案");
+
+    // 還原回乾淨的 main
+    execFileSync("git", ["-C", tempRepo, "checkout", "--", "app.txt"], { stdio: "ignore" });
+    execFileSync("git", ["-C", tempRepo, "checkout", "main"], { stdio: "ignore" });
+
+    // B. 註冊專案並測試 POST /branches (checkout: true) 與開工自動切分支
+    const regRes = await fetch(`${base}/api/projects`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: projId, name: "TASK-278 Repo", path: tempRepo })
+    });
+    assert(regRes.status === 200 || regRes.status === 201);
+
+    const createBranchRes = await fetch(`${base}/api/projects/${encodeURIComponent(projId)}/branches`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ branchName: "feat/inline-co", fromBranch: "main", checkout: true })
+    });
+    assert.equal(createBranchRes.status, 201);
+    const createBranchData = await createBranchRes.json();
+    assert.strictEqual(createBranchData.checkout, true);
+    assert.strictEqual(execFileSync("git", ["-C", tempRepo, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).trim(), "feat/inline-co");
+
+    // C. branch_stream 開工時 repo 停在 feat/inline-co 但任務目標為 feat/target-stream -> 應自動切換並更新 baseCommit
+    const createStreamTaskRes = await fetch(`${base}/api/tasks`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: "Switch branch on start",
+        project: projId,
+        status: "todo",
+        workspaceMode: "branch_stream",
+        targetBranch: "feat/target-stream"
+      })
+    });
+    assert.equal(createStreamTaskRes.status, 201);
+    const streamTask = await createStreamTaskRes.json();
+    createdTaskIds.push(streamTask.id);
+
+    const startStreamRes = await fetch(`${base}/api/tasks/${encodeURIComponent(streamTask.id)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "in_progress" })
+    });
+    assert.equal(startStreamRes.status, 200);
+    const startedStreamTask = await startStreamRes.json();
+    assert.strictEqual(execFileSync("git", ["-C", tempRepo, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).trim(), "feat/target-stream");
+    assert.strictEqual(startedStreamTask.baseCommit, featHeadSha);
+    assert.strictEqual(startedStreamTask.branchSwitchWarning, undefined);
+
+    // D. in_place 工作區有未提交修改時開工切 main -> 不覆寫檔案，寫入 task.branchSwitchWarning
+    fs.writeFileSync(path.join(tempRepo, "app.txt"), "unsaved work\n", "utf8");
+    const createDirtyTaskRes = await fetch(`${base}/api/tasks`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: "Dirty abort switch",
+        project: projId,
+        status: "todo",
+        workspaceMode: "in_place",
+        targetBranch: "main"
+      })
+    });
+    assert.equal(createDirtyTaskRes.status, 201);
+    const dirtyTask = await createDirtyTaskRes.json();
+    createdTaskIds.push(dirtyTask.id);
+
+    const startDirtyRes = await fetch(`${base}/api/tasks/${encodeURIComponent(dirtyTask.id)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "in_progress" })
+    });
+    assert.equal(startDirtyRes.status, 200);
+    const startedDirtyTask = await startDirtyRes.json();
+    assert.strictEqual(execFileSync("git", ["-C", tempRepo, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).trim(), "feat/target-stream");
+    assert.strictEqual(fs.readFileSync(path.join(tempRepo, "app.txt"), "utf8"), "unsaved work\n");
+    assert(startedDirtyTask.branchSwitchWarning && startedDirtyTask.branchSwitchWarning.currentBranch === "feat/target-stream");
+    assert.strictEqual(startedDirtyTask.branchSwitchWarning.targetBranch, "main");
+    assert(startedDirtyTask.branchSwitchWarning.reason.includes("未提交"));
+
+    // E. 驗證 watch-task-gate.js formatWakeupBrief 非 worktree 模式顯示目標分支與不符警示
+    fs.writeFileSync(
+      path.join(tempWatchDataDir, "projects.json"),
+      JSON.stringify([{ id: projId, name: "TASK-278 Repo", path: tempRepo }], null, 2),
+      "utf8"
+    );
+    process.env.TASK_DASHBOARD_DATA_DIR = tempWatchDataDir;
+    const { formatWakeupBrief } = require(path.join(projectDir, "scripts/watch-task-gate"));
+
+    const cleanBrief = formatWakeupBrief(startedStreamTask, "WAKEUP_TRIGGERED");
+    assert(cleanBrief.includes("• 目標分支: feat/target-stream (模式: branch_stream)"), "應顯示目標分支與模式");
+    assert(!cleanBrief.includes("⚠️ 警示：目前工作區分支為"), "分支相符且無 warning 時不應顯示不符警示");
+
+    const warnBrief = formatWakeupBrief(startedDirtyTask, "WAKEUP_TRIGGERED");
+    assert(warnBrief.includes("• 目標分支: main (模式: in_place)"), "應顯示目標分支 main 與模式 in_place");
+    assert(warnBrief.includes("⚠️ 警示：目前工作區分支為 feat/target-stream，與目標分支 main 不符"), "分支不符時應顯示明確警示");
+
+    console.log("    ✅ TASK-278 安全切分支、開工自動切分支、髒工作區保護與哨兵喚醒目標分支提示驗證通過");
+  } finally {
+    if (prevWatchDataDir === undefined) delete process.env.TASK_DASHBOARD_DATA_DIR;
+    else process.env.TASK_DASHBOARD_DATA_DIR = prevWatchDataDir;
+    for (const tid of createdTaskIds) {
+      try { await fetch(`${base}/api/tasks/${encodeURIComponent(tid)}`, { method: "DELETE" }); } catch (_) {}
+    }
+    try {
+      await fetch(`${base}/api/projects/delete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: projId })
+      });
+    } catch (_) {}
+    try { fs.rmSync(tempRepo, { recursive: true, force: true }); } catch (_) {}
+    try { fs.rmSync(tempWatchDataDir, { recursive: true, force: true }); } catch (_) {}
+  }
+})();
+' "$TEST_PORT"
+
 echo "  [9/9] 測試 前端核心互動邏輯與狀態防線 ..."
 node "$PROJECT_DIR/scripts/test_ui_behavior.js"
 node "$PROJECT_DIR/scripts/test_confirmation_ux.js"

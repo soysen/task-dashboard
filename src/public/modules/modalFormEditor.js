@@ -785,26 +785,36 @@ import { loadProjectBranches } from "./branchNavigator.js";
       }
     }
 
-    async function quickCreateBranchInline() {
+    async function quickCreateBranchInline(options = {}) {
       const projId = (document.getElementById('formProject')?.value || '').trim();
       const branchName = (document.getElementById('formQuickBranchName')?.value || '').trim();
       const fromBranch = (document.getElementById('formQuickBranchFrom')?.value || '').trim();
 
       if (!projId) {
-        showToast('請先選擇所屬專案');
-        return;
+        const error = '請先選擇所屬專案';
+        showToast(error);
+        return { success: false, error };
       }
       if (!branchName) {
-        showToast('請輸入新分支名稱');
+        const error = '請輸入新分支名稱';
+        showToast(error);
         document.getElementById('formQuickBranchName')?.focus();
-        return;
+        return { success: false, error };
       }
+
+      const workspaceMode = (document.getElementById('formWorkspaceMode')?.value || 'worktree').trim();
+      const branchData = projectBranchesMap?.[projId];
+      const isDirty = Boolean(branchData?.isMainWorkspaceDirty);
+      const wantsCheckout = typeof options?.checkout === 'boolean'
+        ? options.checkout
+        : (workspaceMode === 'in_place' || workspaceMode === 'branch_stream');
+      const shouldCheckout = wantsCheckout && !isDirty;
 
       try {
         const res = await fetch(`/api/projects/${encodeURIComponent(projId)}/branches`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ branchName, fromBranch })
+          body: JSON.stringify({ branchName, fromBranch, checkout: shouldCheckout })
         });
         const data = await res.json();
         if (!res.ok) {
@@ -818,9 +828,22 @@ import { loadProjectBranches } from "./branchNavigator.js";
         const inputEl = document.getElementById('formQuickBranchName');
         if (inputEl) inputEl.value = '';
         toggleQuickBranchBox(false);
-        showToast(`已從 ${data.fromBranch || fromBranch || 'main'} 建立分支 ${createdBranch}`);
+        if (typeof window !== 'undefined') {
+          window.renderSidebarProjects?.();
+          window.renderContextualHeaderActions?.();
+        }
+        const checkedOut = Boolean(data.checkout);
+        if (checkedOut) {
+          showToast(`已從 ${data.fromBranch || fromBranch || 'main'} 建立並切換至分支 ${createdBranch}`);
+        } else if (wantsCheckout && isDirty) {
+          showToast(`已建立分支 ${createdBranch}（工作區有未提交異動，維持 checkout: false 未切換）`);
+        } else {
+          showToast(`已從 ${data.fromBranch || fromBranch || 'main'} 建立分支 ${createdBranch}`);
+        }
+        return { success: true, branch: createdBranch, checkedOut };
       } catch (err) {
         showToast(`建立分支失敗：${err.message}`);
+        return { success: false, error: err.message };
       }
     }
 

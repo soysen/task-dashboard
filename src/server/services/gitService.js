@@ -791,6 +791,79 @@ function createProjectBranch(repoPath, branchName, fromBranch = '', options = {}
 }
 
 /**
+ * 安全切換專案主工作區至指定分支（若工作區有未提交異動則安全中止，不強制覆寫）
+ * @param {string} repoPath
+ * @param {string} targetBranch
+ * @returns {{ switched: boolean, alreadyOnBranch?: boolean, dirty?: boolean, currentBranch?: string, previousBranch?: string, targetBranch?: string, branch?: string, dirtyFiles?: string[] }}
+ */
+function checkoutProjectBranch(repoPath, targetBranch) {
+  if (!repoPath || !fs.existsSync(repoPath)) {
+    const err = new Error('專案路徑不存在');
+    err.statusCode = 404;
+    throw err;
+  }
+
+  const resolvedPath = path.resolve(String(repoPath));
+  try {
+    const insideWorkTree = runGitArgs(resolvedPath, ['rev-parse', '--is-inside-work-tree']).trim();
+    if (insideWorkTree !== 'true') {
+      const err = new Error('此專案資料夾不是 Git 儲存庫');
+      err.statusCode = 400;
+      throw err;
+    }
+  } catch (e) {
+    if (e.statusCode) throw e;
+    const err = new Error('此專案資料夾不是 Git 儲存庫');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const cleanTarget = String(targetBranch || '').trim();
+  if (!cleanTarget || cleanTarget.startsWith('-')) {
+    const err = new Error('請提供有效的目標分支名稱');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  try {
+    runGitArgs(resolvedPath, ['show-ref', '--verify', '--quiet', `refs/heads/${cleanTarget}`]);
+  } catch (_) {
+    const err = new Error(`找不到目標分支：${cleanTarget}`);
+    err.statusCode = 404;
+    throw err;
+  }
+
+  const currentInfo = getGitBranchInfo(resolvedPath);
+  const currentBranch = currentInfo.branch || '';
+  if (currentBranch === cleanTarget) {
+    return {
+      switched: false,
+      alreadyOnBranch: true,
+      branch: cleanTarget
+    };
+  }
+
+  const dirtyFiles = getRealDirtyFiles(resolvedPath);
+  if (dirtyFiles.length > 0) {
+    return {
+      switched: false,
+      dirty: true,
+      currentBranch,
+      targetBranch: cleanTarget,
+      dirtyFiles
+    };
+  }
+
+  runGitArgs(resolvedPath, ['checkout', cleanTarget], 10000);
+  clearProjectBranchCache(resolvedPath);
+  return {
+    switched: true,
+    previousBranch: currentBranch,
+    branch: cleanTarget
+  };
+}
+
+/**
  * 依專案路徑加互斥鎖序列化執行非同步合併操作
  * @param {string} repoPath
  * @param {Function} fn
@@ -2003,6 +2076,7 @@ module.exports = {
   getGitBranchInfo,
   getProjectBranches,
   createProjectBranch,
+  checkoutProjectBranch,
   clearProjectBranchCache,
   withRepoMergeLock,
   createTaskWorktree,

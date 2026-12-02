@@ -611,9 +611,32 @@ function formatWakeupBrief(task, triggerType = 'WAKEUP_TRIGGERED', runtimeAgentO
     ? `PUT http://localhost:3030/api/tasks/${task.id} 回寫 executionPlan (維持 in_progress 待確認)，勿實作或推進 review；回寫後隨即重啟背景哨兵待命等待使用者確認。`
     : `PUT http://localhost:3030/api/tasks/${task.id} 傳入結構化 JSON (objective, rootCause, resolution, keyChanges, testCommand, exitCode, testSummary, assumptions, deviations, unverified, executionLog) 推進 review，隨即重啟背景哨兵待命。`;
 
+  const workspaceMode = task.workspaceMode || 'worktree';
+  let branchLine = '';
+  if (workspaceMode !== 'worktree' && task.targetBranch) {
+    let currentHeadBranch = '';
+    if (projPath && fs.existsSync(path.join(projPath, '.git'))) {
+      try {
+        currentHeadBranch = execFileSync('git', ['-C', projPath, 'rev-parse', '--abbrev-ref', 'HEAD'], {
+          encoding: 'utf8',
+          timeout: 5000
+        }).trim();
+      } catch (_) {}
+    }
+    const branchMismatch = Boolean(currentHeadBranch && currentHeadBranch !== task.targetBranch);
+    const switchWarning = task.branchSwitchWarning;
+    let warnSuffix = '';
+    if (switchWarning || branchMismatch) {
+      const actualBranch = currentHeadBranch || switchWarning?.currentBranch || 'unknown';
+      const warnReason = switchWarning?.reason ? ` (${switchWarning.reason})` : '';
+      warnSuffix = ` ⚠️ 警示：目前工作區分支為 ${actualBranch}，與目標分支 ${task.targetBranch} 不符${warnReason}，實作前請先確認並切換分支！`;
+    }
+    branchLine = `\n• 目標分支: ${task.targetBranch} (模式: ${workspaceMode})${warnSuffix}`;
+  }
+
   const worktreeLine = task.worktreePath
     ? `\n• 隔離工作區: ${task.worktreePath} (分支: ${task.branchName || `td/${task.id}`} ← ${task.targetBranch || task.baseBranch || 'main'})`
-    : '';
+    : branchLine;
 
   return `================================================================================\n` +
     `[${triggerType}] 任務開工通知${isPendingPlanCreation ? '（待擬定執行計劃）' : ''}：[${task.id}] ${task.title}\n` +
