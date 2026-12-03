@@ -266,6 +266,7 @@ const {
   initProjectHarness,
   scanLocalProjects
 } = require('./services/harnessService');
+const { resolvePromptRoot, readPromptDoc, scanPromptGithubInfo, hasPreCommitHook } = require('./services/promptWorkspace');
 const {
   readSettings,
   writeSettings,
@@ -860,7 +861,30 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
 
   console.log(' [CLI Agent 引擎] 啟動執行任務: ' + task.id + ' - ' + task.title + ' (目錄: ' + projPath + ')');
 
-  const githubInfo = scanProjectGithubInfo(projPath);
+  // Worktree 必須先於 Prompt 組裝建立，Prompt 才能讀取隔離工作區內容
+  let execPath = projPath;
+  let worktreeCreated = false;
+  // 檢查隔離工作區與排隊狀態（若已有有效 worktreePath 直接沿用不重複建立）
+  const workspacePrep = prepareTaskWorkspaceOnStart(projPath, task, tasks);
+  if (workspacePrep.queued) {
+    writeTasks(tasks);
+    console.log(`⏳ [CLI Agent Queue] 任務 ${taskId} 等待 ${workspacePrep.blockedByTaskId} 完成中，暫緩啟動 CLI`);
+    if (callback) callback(new Error(`任務排隊等待 ${workspacePrep.blockedByTaskId} 完成中`));
+    return;
+  }
+  if (task.workspaceMode === 'worktree' && task.worktreePath && fs.existsSync(task.worktreePath)) {
+    execPath = task.worktreePath;
+    worktreeCreated = true;
+    console.log(' [CLI Agent Worktree] 已為任務 ' + taskId + ' 啟用隔離工作區: ' + execPath + ' (分支: ' + task.branchName + ', 基線: ' + task.baseBranch + '@' + (task.baseCommit || '').slice(0, 7) + ')');
+  } else if (settings.cliIsolation === 'worktree' && task.workspaceMode === 'worktree') {
+    console.warn('⚠️ [CLI Agent Worktree] 建立隔離工作區失敗，回退至主目錄');
+  }
+  if (workspacePrep.worktreeCreated) {
+    writeTasks(tasks);
+  }
+
+  const promptRoot = resolvePromptRoot(projPath, task.worktreePath);
+  const githubInfo = scanPromptGithubInfo(scanProjectGithubInfo, promptRoot, projPath);
 
   let skillsSection = '';
   if (githubInfo.skills && githubInfo.skills.length > 0) {
@@ -887,17 +911,13 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
   let docsSection = '';
   if (githubInfo.docs && githubInfo.docs.length > 0) {
     const docContents = githubInfo.docs.map(docFile => {
-      const docPath = path.join(projPath, docFile);
-      let summary = '';
-      try {
-        summary = fs.readFileSync(docPath, 'utf8').slice(0, 1000);
-      } catch (e) {}
+      const summary = readPromptDoc(promptRoot, projPath, docFile, 1000);
       return `--- [${docFile}] ---\n${summary}`;
     }).join('\n\n');
     docsSection = '\n【專案 Agent 規範與架構文檔】\n' + docContents + '\n';
   }
 
-  const effectiveCliDir = (task.worktreePath && fs.existsSync(task.worktreePath)) ? task.worktreePath : projPath;
+  const effectiveCliDir = promptRoot;
   const rawHarnessCmd = (githubInfo.harness && githubInfo.harness.command) ? githubInfo.harness.command : 'npm test / npm run harness:check';
   const harnessCheck = effectiveCliDir
     ? inspectWorkspaceHarness(effectiveCliDir, rawHarnessCmd)
@@ -925,7 +945,7 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
     : '';
 
   const promptText = '【任務開工】[' + task.id + '] ' + task.title + '\n' +
-    '• 專案: ' + task.project + ' (' + projPath + ') | 驗證: ' + harnessCmd + '\n' +
+    '• 專案: ' + task.project + ' (' + projPath + ')' + (promptRoot !== projPath ? ' | Worktree 工作目錄: ' + promptRoot : '') + ' | 驗證: ' + harnessCmd + '\n' +
     '• 需求: ' + (task.description || '無') +
     feedbackSection + '\n' +
     skillsSection +
@@ -938,7 +958,7 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
     styleGuidance +
     '1. Pre-Flight: 優先滿足 Feedback，檢閱規範並執行前置驗證（' + harnessCmd + '）；若任務勾選需確認後再執行且未具備執行計劃，必須先產出完整執行計劃回寫 executionPlan 供確認；若需求包含【最新需求覆蓋】，其內容具備最高優先權，衝突處一律覆蓋舊有描述；面對 > 500 行大檔嚴禁整檔閱讀，必須以 grep-n 先定位後切片 30-50 行，檢索上限 2 次避免 Loop。\n' +
     '2. Implementation: 遵循專案架構最小範圍實作並補齊測試，嚴禁跨專案副作用或跨分支搬運 .github/ 湊門禁；遇原生編譯或未啟動服務等環境阻塞試 1 次即停損列 unverified 推 review；若執行中途遇到業務規格模糊或需拍板事項，嚴禁僅在對話框乾等，請呼叫 PUT http://localhost:3030/api/tasks/' + task.id + ' 寫入 pendingQuestions（含題目、選項與 recommended 推薦項，維持 in_progress），等待使用者於儀表板點選確認後接續（工具差異一律原地直行，嚴禁停等或要求改派）。\n' +
-    '3. Review Promotion: 驗證通過且完成 Pre-Commit 預檢（若專案具備 .git/hooks/pre-commit 必須先執行通過），收集全量 diff，依核心主軸產出 commitMessage ({ subject, body })，推進至 review 並清空 feedback。\n' +
+    '3. Review Promotion: 驗證通過且完成 Pre-Commit 預檢（' + (hasPreCommitHook(promptRoot) ? '專案具備 pre-commit hook，必須先執行通過' : '若專案具備 pre-commit hook 必須先執行通過') + '），收集全量 diff，依核心主軸產出 commitMessage ({ subject, body })，推進至 review 並清空 feedback。\n' +
     '【執行紀錄證據】：executionLog 必須逐步記錄實際檢閱檔案、診斷結果、修改檔案與原因，以及每項驗證的命令、工作目錄、退出碼與實際 stdout/stderr。區分工作摘要與原始執行細節，不得僅寫「測試通過／工作完成」，不得宣稱未執行的檢查已通過；保留可用輸出且不得截斷，敏感憑證不得寫入日誌。';
 
   const customEnv = buildCustomEnv(effectiveCliDir);
@@ -964,27 +984,6 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
   } else {
     bin = 'bash';
     args = ['-c', buildCliCommand(rawCliCmd, promptText)];
-  }
-
-  // 檢查隔離工作區與排隊狀態（若已有有效 worktreePath 直接沿用不重複建立）
-  let execPath = projPath;
-  let worktreeCreated = false;
-  const workspacePrep = prepareTaskWorkspaceOnStart(projPath, task, tasks);
-  if (workspacePrep.queued) {
-    writeTasks(tasks);
-    console.log(`⏳ [CLI Agent Queue] 任務 ${taskId} 等待 ${workspacePrep.blockedByTaskId} 完成中，暫緩啟動 CLI`);
-    if (callback) callback(new Error(`任務排隊等待 ${workspacePrep.blockedByTaskId} 完成中`));
-    return;
-  }
-  if (task.workspaceMode === 'worktree' && task.worktreePath && fs.existsSync(task.worktreePath)) {
-    execPath = task.worktreePath;
-    worktreeCreated = true;
-    console.log(' [CLI Agent Worktree] 已為任務 ' + taskId + ' 啟用隔離工作區: ' + execPath + ' (分支: ' + task.branchName + ', 基線: ' + task.baseBranch + '@' + (task.baseCommit || '').slice(0, 7) + ')');
-  } else if (settings.cliIsolation === 'worktree' && task.workspaceMode === 'worktree') {
-    console.warn('⚠️ [CLI Agent Worktree] 建立隔離工作區失敗，回退至主目錄');
-  }
-  if (workspacePrep.worktreeCreated) {
-    writeTasks(tasks);
   }
 
   // 設定負責人為 CLI
