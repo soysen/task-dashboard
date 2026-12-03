@@ -9,6 +9,13 @@ echo "🧪 執行 Task Dashboard 後端 API 測試..."
 node --check "$PROJECT_DIR/src/server/server.js"
 echo "  ✅ server.js 語法檢查通過"
 
+# 宿主可能以 GIT_CONFIG_* 注入 safe.bareRepository=explicit，導致臨時 bare origin 無法 push；
+# 僅於測試作用域尾端追加覆蓋（保留宿主其他設定），須在啟動 SERVER_PID 前匯出
+GIT_CFG_IDX=${GIT_CONFIG_COUNT:-0}
+export "GIT_CONFIG_KEY_${GIT_CFG_IDX}=safe.bareRepository"
+export "GIT_CONFIG_VALUE_${GIT_CFG_IDX}=all"
+export GIT_CONFIG_COUNT=$((GIT_CFG_IDX+1))
+
 # 測試啟動伺服器並驗證 API
 TEST_PORT=3039
 TEST_DATA_DIR="$PROJECT_DIR/.tmp_test_data"
@@ -1626,7 +1633,7 @@ const { createTaskWorktree, mergeTaskWorktree, checkTaskBaseDrift } = require(".
 
   try {
     // 初始化裸遠端與本地倉庫（含 main 與 feature/智慧客服 分支）
-    execFileSync("git", ["init", "--bare", originBare]);
+    execFileSync("git", ["init", "--bare", "-b", "main", originBare]);
     execFileSync("git", ["-C", tempRepo, "init", "-b", "main"]);
     execFileSync("git", ["-C", tempRepo, "config", "user.email", "tester@example.com"]);
     execFileSync("git", ["-C", tempRepo, "config", "user.name", "Tester"]);
@@ -1922,7 +1929,7 @@ const {
     assert.strictEqual(unknownInfo.webBaseUrl, "");
 
     // 3. 建立測試用本地 Git 倉庫 + Bare origin，並註冊專案至伺服器
-    execFileSync("git", ["init", "--bare", originBare]);
+    execFileSync("git", ["init", "--bare", "-b", "main", originBare]);
     execFileSync("git", ["-C", tempRepo, "init", "-b", "main"]);
     execFileSync("git", ["-C", tempRepo, "config", "user.email", "tester@example.com"]);
     execFileSync("git", ["-C", tempRepo, "config", "user.name", "Tester"]);
@@ -2247,7 +2254,7 @@ const { execFileSync } = require("child_process");
   const createdTaskIds = [];
 
   try {
-    execFileSync("git", ["init", "--bare", originBare], { stdio: "ignore" });
+    execFileSync("git", ["init", "--bare", "-b", "main", originBare], { stdio: "ignore" });
     execFileSync("git", ["-C", tempRepo, "init", "-b", "main"], { stdio: "ignore" });
     execFileSync("git", ["-C", tempRepo, "config", "user.email", "test@example.com"], { stdio: "ignore" });
     execFileSync("git", ["-C", tempRepo, "config", "user.name", "Test Runner"], { stdio: "ignore" });
@@ -2716,6 +2723,7 @@ node "$PROJECT_DIR/scripts/test_ui_behavior.js"
 node "$PROJECT_DIR/scripts/test_confirmation_ux.js"
 node "$PROJECT_DIR/scripts/test_plan_html_ux.js"
 node "$PROJECT_DIR/scripts/test_agent_provider_adapter.js"
+node "$PROJECT_DIR/scripts/test_submit_plan.js"
 node "$PROJECT_DIR/scripts/test_prompt_worktree.js"
 node "$PROJECT_DIR/scripts/test_commit_generator.js"
 node "$PROJECT_DIR/scripts/test_execution_logs.js"

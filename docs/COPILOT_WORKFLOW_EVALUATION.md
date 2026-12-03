@@ -24,3 +24,8 @@
 ## 3. 邊界與假設
 - 依使用者最新授權「如需修改程式碼直接調整」，本卡納入 `app.js` 與其測試；`watch-task-gate.js`（Application Support 副本）與 `server.js` 不修改。
 - 計劃檔 `.github/harness/plan/task-284-build-plan.md` 已與 `executionPlan` 同步，避免 `harness:check` 檢查 3 失敗。
+
+## 4. TASK-285 後續落地
+- git 同步測試失敗根因：宿主以 `GIT_CONFIG_*` 注入 `safe.bareRepository=explicit`，且 `git init --bare` 預設分支非 main 導致 peer clone 無 main。`test_server.sh` 於啟動 server 前以尾端追加索引匯出 `safe.bareRepository=all`（保留宿主其他設定），三處臨時 bare repo 改 `-b main`；未動生產端 `gitService.js`。
+- `scripts/submit_plan.js`：校驗 Handoff Contract 並 PUT `{status, executionPlan}`；`--rearm` 於前台 `stdio:'inherit'` 接管單次哨兵（不用 detached）。測試 `scripts/test_submit_plan.js` 用假 Server 隔離。
+- `[GRAPH]` 指引改為一行基底指令 + 子命令參數。其餘 `formatWakeupBrief` 版面維持原 bullet 結構以保留既有測試識別字串。

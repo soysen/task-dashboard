@@ -29,6 +29,7 @@ Agent 的終端為無狀態、不載入 nvm 的子行程，裸 `node` 會 exit 1
 PATH="$(ls -d "$HOME"/.nvm/versions/node/v*/bin 2>/dev/null | sort -V | tail -n 1):$PATH" \
   node "$HOME/Library/Application Support/TaskDashboard/watch-task-gate.js" --agent=copilot
 ```
+計劃回寫請用 `node scripts/submit_plan.js <TASK_ID> .github/harness/plan/<id>-build-plan.md`（校驗 Handoff Contract 並 PUT `executionPlan`；未帶 `--rearm` 會印出重掛指令，帶 `--rearm` 則於前台直接接管執行單次哨兵，嚴禁 detached 孤兒行程）。
 哨兵須以背景模式執行；喚醒後依輸出實作，推進 review 或回寫 `executionPlan` 後才重啟（子代理運行期間嚴禁重啟）。
 
 ---

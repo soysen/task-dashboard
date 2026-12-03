@@ -304,11 +304,11 @@ function formatGitNexusGuidance(projPath, options = {}) {
   if (!info.hasGitNexus) return '';
 
   const fullPrefix = info.envPrefix ? `${info.envPrefix} ${info.commandPrefix}` : info.commandPrefix;
-  const staleStep = info.isStale
-    ? `索引落後 HEAD，請先執行 ${fullPrefix} analyze --index-only${info.usingFallbackRepo ? ` ${info.repoFlag}` : ''} 更新索引；`
-    : '';
+  // 只印一次完整環境前綴基底指令（終端每次呼叫為獨立行程，不可依賴 export 變數），其餘僅列子命令參數
+  const base = `${fullPrefix} <子命令> ${info.repoFlag}`;
+  const staleStep = info.isStale ? '索引落後 HEAD，請先以子命令 analyze --index-only 更新索引；' : '';
 
-  return `• 【專案 Code Graph (先圖譜後讀檔)】: ${staleStep}讀取業務檔案前，請先執行 ${fullPrefix} query "<關鍵字>" ${info.repoFlag} 或 ${fullPrefix} impact <symbol> --direction upstream ${info.repoFlag} 鎖定呼叫鏈與受影響檔案，再切片 read_file。`;
+  return `• 【專案 Code Graph (先圖譜後讀檔)】: 基底指令 ${base}；${staleStep}讀取業務檔案前，請先以子命令 query "<關鍵字>" 或 impact <symbol> --direction upstream 鎖定呼叫鏈與受影響檔案，再切片 read_file。`;
 }
 
 module.exports = {
