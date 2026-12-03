@@ -25,6 +25,8 @@ const {
   formatTierStrategy
 } = require('./agentProviderAdapter');
 const {
+  detectProjectNodeEnv,
+  inspectWorkspaceHarness,
   detectProjectGitNexus,
   formatGitNexusGuidance
 } = require('./gitnexusDetector');
@@ -327,7 +329,7 @@ if (!fs.existsSync(BASE_DATA_DIR)) {
   }
 });
 
-// 自動釋出並同步 watch-task-gate.js 哨兵腳本至 Application Support
+// 自動釋出並同步 watch-task-gate.js 與附屬適配模組至 Application Support（消除舊版模組遮蔽）
 const GATE_SCRIPT_NAME = 'watch-task-gate.js';
 const destGateScript = path.join(BASE_DATA_DIR, GATE_SCRIPT_NAME);
 const candidateGateSources = [
@@ -348,20 +350,48 @@ if (srcGateScript) {
   }
 }
 
+['agentProviderAdapter.js', 'gitnexusDetector.js'].forEach(helperName => {
+  const srcHelper = path.join(__dirname, helperName);
+  const destHelper = path.join(BASE_DATA_DIR, helperName);
+  if (fs.existsSync(srcHelper)) {
+    try {
+      fs.copyFileSync(srcHelper, destHelper);
+    } catch (err) {
+      if (err.code !== 'EPERM') {
+        console.error(`[Gate Helper] 同步 ${helperName} 至 Application Support 失敗:`, err);
+      }
+    }
+  }
+});
+
 let lastInspectionTime = null;
 let lastInspectionResult = { inspectedAt: null, updatedCount: 0, inProgressCount: 0, status: 'idle' };
 
 let gitProjectsStatusCache = { timestamp: 0, data: null };
 
-// 建立包含 nvm node 路徑的 custom env (避免硬編碼版本號導致路徑不存在)
-function buildCustomEnv() {
+function compareSemverDesc(a, b) {
+  const pa = String(a || '').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+  const pb = String(b || '').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((pb[i] || 0) !== (pa[i] || 0)) return (pb[i] || 0) - (pa[i] || 0);
+  }
+  return 0;
+}
+
+// 建立包含 nvm node 路徑的 custom env（優先配對專案 .nvmrc 主版號，否則取最高穩定版避免字典序誤選 v10）
+function buildCustomEnv(projPath = '') {
   let nvmBinPath = '';
   try {
-    const nvmVersionsDir = path.join(USER_HOME, '.nvm', 'versions', 'node');
-    if (fs.existsSync(nvmVersionsDir)) {
-      const versions = fs.readdirSync(nvmVersionsDir).filter(v => v.startsWith('v'));
-      if (versions.length > 0) {
-        nvmBinPath = path.join(nvmVersionsDir, versions[0], 'bin');
+    const nodeEnv = detectProjectNodeEnv(projPath);
+    if (nodeEnv && nodeEnv.matchedBinDir) {
+      nvmBinPath = nodeEnv.matchedBinDir;
+    } else {
+      const nvmVersionsDir = path.join(USER_HOME, '.nvm', 'versions', 'node');
+      if (fs.existsSync(nvmVersionsDir)) {
+        const versions = fs.readdirSync(nvmVersionsDir).filter(v => v.startsWith('v')).sort(compareSemverDesc);
+        if (versions.length > 0) {
+          nvmBinPath = path.join(nvmVersionsDir, versions[0], 'bin');
+        }
       }
     }
   } catch (e) { /* ignore */ }
@@ -865,7 +895,14 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
     docsSection = '\n【專案 Agent 規範與架構文檔】\n' + docContents + '\n';
   }
 
-  const harnessCmd = (githubInfo.harness && githubInfo.harness.command) ? githubInfo.harness.command : 'npm test / npm run harness:check';
+  const effectiveCliDir = (task.worktreePath && fs.existsSync(task.worktreePath)) ? task.worktreePath : projPath;
+  const rawHarnessCmd = (githubInfo.harness && githubInfo.harness.command) ? githubInfo.harness.command : 'npm test / npm run harness:check';
+  const harnessCheck = effectiveCliDir
+    ? inspectWorkspaceHarness(effectiveCliDir, rawHarnessCmd)
+    : { exists: true, effectiveCmd: rawHarnessCmd, warning: '' };
+  const harnessCmd = harnessCheck.warning ? `${harnessCheck.effectiveCmd} (${harnessCheck.warning})` : harnessCheck.effectiveCmd;
+  const nodeEnv = effectiveCliDir ? detectProjectNodeEnv(effectiveCliDir, { fallbackProjPath: projPath }) : null;
+  const nodeEnvGuidance = (nodeEnv && nodeEnv.hint) ? `• 【${nodeEnv.hint}】\n` : '';
 
   const rawCliCmd = (settings.cliCommand || 'hermes').trim();
   const cliProviderMatch = rawCliCmd.match(/\b(copilot|claude|codex|antigravity|agy)\b/i);
@@ -874,7 +911,7 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
   const feedbackSection = task.feedback ? '\n• 【最高優先 Feedback】: ' + task.feedback : '';
   const tier = determineTaskTier(task);
   const subagentGuidance = formatTierStrategy(tier, resolveProvider(task, cliProviderHint)) + '\n';
-  const gitnexusLine = formatGitNexusGuidance(projPath);
+  const gitnexusLine = formatGitNexusGuidance(effectiveCliDir, { fallbackRepoPath: projPath });
   const gitnexusGuidance = gitnexusLine ? gitnexusLine + '\n' : '';
 
   const isPendingPlanCreation = Boolean(task.requiresConfirmation && (!task.executionPlan || !task.executionPlan.trim()));
@@ -892,16 +929,17 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
     skillsSection +
     docsSection +
     '【3-Phase Gate 規範】：\n' +
+    nodeEnvGuidance +
     gitnexusGuidance +
     subagentGuidance +
     confirmationGuidance +
     styleGuidance +
     '1. Pre-Flight: 優先滿足 Feedback，檢閱規範並執行前置驗證（' + harnessCmd + '）；若任務勾選需確認後再執行且未具備執行計劃，必須先產出完整執行計劃回寫 executionPlan 供確認；若需求包含【最新需求覆蓋】，其內容具備最高優先權，衝突處一律覆蓋舊有描述；面對 > 500 行大檔嚴禁整檔閱讀，必須以 grep-n 先定位後切片 30-50 行，檢索上限 2 次避免 Loop。\n' +
-    '2. Implementation: 遵循專案架構最小範圍實作並補齊測試，嚴禁跨專案副作用；若執行中途遇到規格模糊或需拍板事項，嚴禁僅在對話框乾等，請呼叫 PUT http://localhost:3030/api/tasks/' + task.id + ' 寫入 pendingQuestions（含題目、選項與 recommended 推薦項，維持 in_progress），等待使用者於儀表板點選確認後接續（僅限業務規格疑問才寫入 pendingQuestions；若當前環境無特定雙階段交棒或子代理工具，一律原地直接實作，嚴禁停等或要求改派）。\n' +
+    '2. Implementation: 遵循專案架構最小範圍實作並補齊測試，嚴禁跨專案副作用或跨分支搬運 .github/ 湊門禁；遇原生編譯或未啟動服務等環境阻塞試 1 次即停損列 unverified 推 review；若執行中途遇到業務規格模糊或需拍板事項，嚴禁僅在對話框乾等，請呼叫 PUT http://localhost:3030/api/tasks/' + task.id + ' 寫入 pendingQuestions（含題目、選項與 recommended 推薦項，維持 in_progress），等待使用者於儀表板點選確認後接續（工具差異一律原地直行，嚴禁停等或要求改派）。\n' +
     '3. Review Promotion: 驗證通過且完成 Pre-Commit 預檢（若專案具備 .git/hooks/pre-commit 必須先執行通過），收集全量 diff，依核心主軸產出 commitMessage ({ subject, body })，推進至 review 並清空 feedback。\n' +
     '【執行紀錄證據】：executionLog 必須逐步記錄實際檢閱檔案、診斷結果、修改檔案與原因，以及每項驗證的命令、工作目錄、退出碼與實際 stdout/stderr。區分工作摘要與原始執行細節，不得僅寫「測試通過／工作完成」，不得宣稱未執行的檢查已通過；保留可用輸出且不得截斷，敏感憑證不得寫入日誌。';
 
-  const customEnv = buildCustomEnv();
+  const customEnv = buildCustomEnv(effectiveCliDir);
 
   // 解析 CLI 指令與參數
   let bin = rawCliCmd.split(/\s+/)[0];
@@ -2580,6 +2618,16 @@ function runNativeFolderPicker(promptText, callback) {
                 liveModifiedFiles: (proc.liveModifiedFiles && proc.liveModifiedFiles.length > 0) ? proc.liveModifiedFiles : (sliceInfo && sliceInfo.updatedFiles) || [],
                 recentTail: (proc.recentLines || []).slice(-20).join('\n')
               };
+            } else if (t.needsHuman === true || t.status === 'needs_human' || Number(t.fixRoundCount || 0) >= 2) {
+              item.liveStatus = {
+                isRunning: false,
+                elapsedSeconds: 0,
+                isStalled: false,
+                lastUpdatedMs: lastUpdatedMs,
+                currentAction: '已暫停自動執行，等待人工接手處理',
+                liveModifiedFiles: (sliceInfo && sliceInfo.updatedFiles) || [],
+                recentTail: sliceInfo && sliceInfo.evidence ? `[驗證證據]\n${sliceInfo.evidence}` : ''
+              };
             } else if (sliceInfo) {
               item.liveStatus = {
                 isRunning: true,
@@ -3124,6 +3172,11 @@ function runNativeFolderPicker(promptText, callback) {
         } else if (prevStatus === 'needs_human' && data.status === 'in_progress' && data.fixRoundCount === undefined && data.needsHuman !== false) {
           data.status = 'needs_human';
           data.needsHuman = true;
+          data.claimedBy = null;
+          data.claimedAt = null;
+        } else if (data.needsHuman === true && (data.status === undefined ? prevStatus === 'in_progress' : data.status === 'in_progress')) {
+          // Agent 停損回報 needsHuman: true 但漏改狀態時，自動收斂至 needs_human 並釋放鎖定，防止滯留 in_progress 假執行
+          data.status = 'needs_human';
           data.claimedBy = null;
           data.claimedAt = null;
         }

@@ -22,8 +22,8 @@ const USER_HOME = process.env.HOME || os.homedir();
 function loadAgentProviderAdapter() {
   const candidates = [
     path.resolve(__dirname, '../src/server/agentProviderAdapter'),
-    path.join(__dirname, 'agentProviderAdapter'),
-    path.join(USER_HOME, 'projects/task-dashboard/src/server/agentProviderAdapter')
+    path.join(USER_HOME, 'projects/task-dashboard/src/server/agentProviderAdapter'),
+    path.join(__dirname, 'agentProviderAdapter')
   ];
   for (const c of candidates) {
     try {
@@ -50,8 +50,8 @@ const { formatTierStrategy, resolveProvider } = loadAgentProviderAdapter();
 function loadGitNexusDetector() {
   const candidates = [
     path.resolve(__dirname, '../src/server/gitnexusDetector'),
-    path.join(__dirname, 'gitnexusDetector'),
-    path.join(USER_HOME, 'projects/task-dashboard/src/server/gitnexusDetector')
+    path.join(USER_HOME, 'projects/task-dashboard/src/server/gitnexusDetector'),
+    path.join(__dirname, 'gitnexusDetector')
   ];
   for (const c of candidates) {
     try {
@@ -62,10 +62,16 @@ function loadGitNexusDetector() {
   }
   return {
     detectProjectGitNexus: () => ({ hasGitNexus: false }),
-    formatGitNexusGuidance: () => ''
+    formatGitNexusGuidance: () => '',
+    detectProjectNodeEnv: () => ({ requiredRaw: '', requiredMajor: null, matchedVersion: '', pathPrefix: '' }),
+    inspectWorkspaceHarness: (_, cmd) => ({ effectiveCmd: cmd || 'npm test', missingScript: '', warning: '' })
   };
 }
-const { formatGitNexusGuidance } = loadGitNexusDetector();
+const {
+  formatGitNexusGuidance,
+  detectProjectNodeEnv = () => ({ requiredRaw: '', requiredMajor: null, matchedVersion: '', pathPrefix: '' }),
+  inspectWorkspaceHarness = (_, cmd) => ({ effectiveCmd: cmd || 'npm test', missingScript: '', warning: '' })
+} = loadGitNexusDetector();
 const DEFAULT_APP_SUPPORT_DIR = process.env.TASK_DASHBOARD_DATA_DIR || path.join(USER_HOME, 'Library/Application Support/TaskDashboard');
 
 // 解析命令列參數 (例如 node watch-task-gate.js --agent=antigravity --tier=micro,standard 或 --conversationId=conv_123 --replace)
@@ -544,8 +550,14 @@ function formatWakeupBrief(task, triggerType = 'WAKEUP_TRIGGERED', runtimeAgentO
   const activeAgent = runtimeAgentOverride !== null ? runtimeAgentOverride : targetAgent;
   const activeProvider = resolveProvider(task, activeAgent);
   const strategyText = formatTierStrategy(tier, activeProvider);
-  const gitnexusLine = projPath ? formatGitNexusGuidance(projPath) : '';
+  const effectiveWorkspaceDir = (task.worktreePath && fs.existsSync(task.worktreePath)) ? task.worktreePath : projPath;
+  const gitnexusLine = effectiveWorkspaceDir ? formatGitNexusGuidance(effectiveWorkspaceDir, { fallbackRepoPath: projPath }) : '';
   const gitnexusText = gitnexusLine ? `\n${gitnexusLine}` : '';
+  const nodeEnv = effectiveWorkspaceDir ? detectProjectNodeEnv(effectiveWorkspaceDir, { fallbackProjPath: projPath }) : null;
+  const rawHarnessCmd = (p && p.harness && p.harness.command) ? p.harness.command : 'npm test';
+  const harnessStatus = effectiveWorkspaceDir
+    ? inspectWorkspaceHarness(effectiveWorkspaceDir, rawHarnessCmd)
+    : { exists: true, effectiveCmd: rawHarnessCmd, warning: '' };
 
   if (p && Array.isArray(p.skills) && p.skills.length > 0) {
     let matched = [];
@@ -573,15 +585,22 @@ function formatWakeupBrief(task, triggerType = 'WAKEUP_TRIGGERED', runtimeAgentO
       }
     }
 
-    // 3. 驗證 Skills 與 Harness
+    // 3. 驗證 Skills、實際工作區 Harness 與 Node 環境配方（單行合併避免行數超標）
     const verifySkills = p.skills.filter(s => VERIFY_SKILL_IDS.includes(s.id));
-    const harnessCmd = (p.harness && p.harness.command) ? p.harness.command : 'npm test';
     const verifyParts = [];
     if (verifySkills.length > 0) {
       verifyParts.push(verifySkills.map(s => `${s.label || s.id} (${s.path || s.id})`).join('、'));
     }
-    verifyParts.push(`Harness: ${harnessCmd}`);
+    verifyParts.push(harnessStatus.warning ? `Harness: ${harnessStatus.warning}` : `Harness: ${harnessStatus.effectiveCmd}`);
+    if (nodeEnv && nodeEnv.hint) {
+      verifyParts.push(nodeEnv.hint);
+    }
     verifySkillsText = `\n• 【專案驗證 Skills & Harness】: ${verifyParts.join(' | ')}`;
+  } else if ((harnessStatus && harnessStatus.warning) || (nodeEnv && nodeEnv.hint)) {
+    const envParts = [];
+    if (harnessStatus && harnessStatus.warning) envParts.push(`Harness: ${harnessStatus.warning}`);
+    if (nodeEnv && nodeEnv.hint) envParts.push(nodeEnv.hint);
+    verifySkillsText = `\n• 【工作區驗證與環境配方】: ${envParts.join(' | ')}`;
   }
 
   const sentinelSettings = readJsonSafe(path.join(dataDir, 'settings.json'), {});
@@ -592,8 +611,8 @@ function formatWakeupBrief(task, triggerType = 'WAKEUP_TRIGGERED', runtimeAgentO
     ? `若具 ${activeProvider.planExitTool} 則 0 讀碼第 1 步交棒，無該工具則直接於當前工作階段實作`
     : '若處於雙階段規劃模式則 0 讀碼交棒執行，否則直接於當前工作階段實作';
   const ruleText = tier === 'micro'
-    ? `• 執行規範: ${styleHint}依 ${STANDARD_DOC} 3-Phase Gate，於當前工作階段以 grep-n 切片最小實作，Phase 3 須過 Pre-Commit 與 harness。`
-    : `• 執行規範: ${styleHint}依 ${STANDARD_DOC} 3-Phase Gate（${handoffRule}，嚴禁因缺少交棒工具停等或要求改派；>500 行 grep-n 切片；Phase 3 須過 Pre-Commit 與 harness）。`;
+    ? `• 執行規範: ${styleHint}依 ${STANDARD_DOC} 3-Phase Gate，於當前工作階段以 grep-n 切片最小實作，Phase 3 須過 Pre-Commit 與 harness（遇環境/原生編譯/缺服務阻塞試 1 次即停損列 unverified 推 review，禁跨分支搬運 .github 或建暫時連結）。`
+    : `• 執行規範: ${styleHint}依 ${STANDARD_DOC} 3-Phase Gate（${handoffRule}，嚴禁因缺少交棒工具停等或要求改派；>500 行 grep-n 切片；Phase 3 須過 Pre-Commit 與 harness；遇環境/原生編譯/缺服務阻塞試 1 次即停損列 unverified 推 review，禁跨分支搬運 .github 或建暫時連結）。`;
 
   const isPendingPlanCreation = Boolean(task.requiresConfirmation && (!task.executionPlan || !task.executionPlan.trim()));
   const confirmationText = isPendingPlanCreation

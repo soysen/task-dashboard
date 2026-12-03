@@ -294,6 +294,16 @@ import {
               ` : ''}
 
               ${isInProgress ? (() => {
+                if (isNeedsHuman) {
+                  return `
+                    <div class="rounded-lg px-2 py-1.5 bg-rose-50/90 dark:bg-rose-950/35 text-rose-900 dark:text-rose-200 text-[10px] flex items-center justify-between gap-1.5">
+                      <span class="flex items-center gap-1.5 font-semibold truncate">
+                        <span class="w-2 h-2 rounded-full bg-rose-500 flex-shrink-0"></span>
+                        <span class="truncate">🛑 已暫停自動執行 · 點擊檢視阻塞原因</span>
+                      </span>
+                    </div>
+                  `;
+                }
                 if (hasPendingQuestions) {
                   const firstQ = pendingQuestionsList[0] ? pendingQuestionsList[0].question : '有待確認事項需要您拍板';
                   return `

@@ -504,16 +504,41 @@ async function main() {
     const cbEvents = fs.readFileSync(eventsFile, 'utf8');
     assert(cbEvents.includes('fix_round_circuit_break'), 'task-events.jsonl 必須記錄 fix_round_circuit_break');
 
+    // 確認 server 啟動時已自動同步 watch-task-gate.js、agentProviderAdapter.js 與 gitnexusDetector.js 至資料目錄
+    ['watch-task-gate.js', 'agentProviderAdapter.js', 'gitnexusDetector.js'].forEach(syncFile => {
+      assert(fs.existsSync(path.join(dataDir, syncFile)), `server 啟動必須同步 ${syncFile} 至 Application Support 資料目錄`);
+    });
+
+    // 驗證 Agent 顯式回報 needsHuman: true（但漏改或維持 status: in_progress）時，自動收斂至 needs_human 並解除假執行狀態
+    const copilotStopTask = await (await request('/api/tasks', 'POST', {
+      title: 'Copilot 停損收斂測試',
+      description: '驗證 needsHuman=true 不滯留 in_progress',
+      status: 'in_progress',
+      project: 'demo',
+      assignee: 'Copilot',
+      workspaceMode: 'in_place',
+      claimedBy: 'copilot:lease-test-stop'
+    })).json();
+    const stoppedRes = await (await request(`/api/tasks/${copilotStopTask.id}`, 'PUT', {
+      status: 'in_progress',
+      needsHuman: true,
+      unverified: ['node-sass 4.14.1 不支援 arm64']
+    })).json();
+    assert.equal(stoppedRes.status, 'needs_human', '回報 needsHuman: true 且傳入 in_progress 時必須自動收斂為 status: needs_human');
+    assert.equal(stoppedRes.needsHuman, true, 'needsHuman 旗標應維持 true');
+    assert.equal(stoppedRes.claimedBy, null, '收斂至 needs_human 時必須清空 claimedBy 租約');
+
     // 確認哨兵 watch-task-gate.js 不會再喚醒此 needs_human 任務
     const prevGateDir = process.env.TASK_DASHBOARD_DATA_DIR;
     process.env.TASK_DASHBOARD_DATA_DIR = dataDir;
     try {
       const { findActionableTask, isTaskCircuitBroken } = require('./watch-task-gate');
       assert.equal(isTaskCircuitBroken(reject2), true, 'isTaskCircuitBroken 必須判定熔斷任務為 true');
+      assert.equal(isTaskCircuitBroken(stoppedRes), true, 'isTaskCircuitBroken 必須判定停損任務為 true');
       const allTasksNow = JSON.parse(fs.readFileSync(path.join(dataDir, 'tasks.json'), 'utf8'));
-      const nonCbTasks = allTasksNow.filter(t => t.id === cbTask.id);
+      const nonCbTasks = allTasksNow.filter(t => t.id === cbTask.id || t.id === copilotStopTask.id);
       fs.writeFileSync(path.join(dataDir, 'tasks.json'), JSON.stringify(nonCbTasks, null, 2));
-      assert.equal(findActionableTask(), null, '哨兵絕對不可喚醒 needs_human 熔斷任務');
+      assert.equal(findActionableTask(), null, '哨兵絕對不可喚醒 needs_human 熔斷或停損任務');
     } finally {
       process.env.TASK_DASHBOARD_DATA_DIR = prevGateDir;
     }

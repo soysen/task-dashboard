@@ -156,6 +156,10 @@ flowchart TD
    - **主動偵測**：檢查專案是否存在 `.git/hooks/pre-commit`、`.husky/pre-commit`，或 `package.json` 中的 `scripts.pre-commit` / `scripts.lint`。
    - **暫存與模擬驗證**：若存在 Pre-commit 機制，Agent 必須先執行 `git add -A` 暫存變更，並主動執行該 Pre-commit 腳本（或執行 `git commit --dry-run` 模擬提交）。
    - **原地自癒 (Self-Healing)**：若 Pre-commit 檢驗失敗（如 lint 格式錯誤、缺少測試日誌或 Harness Evidence 檢核不符），Agent **必須在 Phase 3 內原地排查並修復完畢**，確保 Pre-commit 順利獲得 Exit Code 0 後，方可推進至 `review`。
+   - **無狀態終端 Node 環境注入與環境阻塞 1 次停損規則 (Env Blocker Stop-Loss)**：
+     - 在 `--norc --noprofile` 無狀態終端中禁止依賴互動式 `nvm use`；若哨兵已提供 `PATH="$HOME/.nvm/versions/node/vX.Y.Z/bin:$PATH"` 專案環境配方，執行測試、打包或委派 Subagent（如 Copilot `runSubagent` / `task`）時**必須完整帶入該 `PATH` 前綴與工作區路徑**。
+     - 若隔離 Worktree 之舊分支 `package.json` 尚未包含主分支新增的 `harness` script，一律改跑既有測試並將缺項寫入 `unverified`，**嚴禁跨分支從主目錄搬運 `.github/` 或修改 `package.json` 湊門禁**。
+     - 遇本機環境限制（如原生模組 `node-sass` ABI/arm64 不相容、本地 API Proxy 未啟動、Worktree 無獨立 `node_modules`）**嘗試 1 次失敗即停損寫入 `unverified` 並正常推進 `review`**，嚴禁建立暫時 symlink、重搭基建或將任務滯留於 `in_progress`。
 3. **全量完整 Git Diff 採集**：
    - 記錄實際修改檔案清單 `modifiedFiles`。
    - 記錄產生的 `diff`：必須包含已追蹤 (`git diff HEAD`) 與未追蹤 (`git diff --no-index /dev/null <untracked>`) 檔案之全量完整無截斷 diff。

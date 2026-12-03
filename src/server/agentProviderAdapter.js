@@ -55,13 +55,14 @@ const PROVIDER_MATRIX = {
   copilot: {
     name: 'copilot',
     label: 'VS Code Copilot',
-    fastExecutor: 'Copilot Subagent (Fast / Default Agent Mode)',
-    balancedExecutor: 'Copilot Subagent (Balanced / Agent Mode)',
+    fastExecutor: 'Copilot Subagent (呼叫 runSubagent / task 工具)',
+    balancedExecutor: 'Copilot Subagent (Balanced / 呼叫 runSubagent / task 工具)',
     reasoningVerifier: 'Copilot Verifier (Reasoning / 深度推理模式)',
     nativeOrchestrator: 'Copilot Plan→Agent 雙階段',
     directExecutor: 'Copilot Fast 單線程直行',
     planExitTool: null,
-    subagentMechanism: 'Agent Mode / Sub-tasks'
+    subagentTool: 'runSubagent (VS Code) / task (Copilot CLI)',
+    subagentMechanism: 'runSubagent / task Tool'
   },
   generic: {
     name: 'generic',
@@ -311,7 +312,14 @@ function formatTierStrategy(tier, providerOrName = null, options = null) {
 
   if (tier === 'heavy') {
     const swarmSuffix = formatSwarmGuidance(provider, options);
+    if (provider.subagentTool) {
+      return `• 執行策略 (Tier: heavy Planner→Executor 切片): 若具雙階段交棒工具則由 ${provider.nativeOrchestrator} 0 讀碼第 1 步立即交棒內建執行階段 (${provider.directExecutor}) 拆寫 Handoff Contract；一般工作階段優先呼叫 ${provider.subagentTool} 開啟 ${provider.fastExecutor} 逐片實作與排障以隔離長日誌（Model: "inherit"，呼叫時必須將專案 Node PATH 前綴與工作區路徑寫入 Subagent prompt！無子代理工具則原地逐片實作，嚴禁停等或要求改派；單點排障達 2 次即停損列 unverified）；含 cross-model-review 或 riskDoor one-way 另開 ${provider.reasoningVerifier}${swarmSuffix}`;
+    }
     return `• 執行策略 (Tier: heavy Planner→Executor 切片): 若具雙階段交棒工具則由 ${provider.nativeOrchestrator} 0 讀碼第 1 步立即交棒內建執行階段 (${provider.directExecutor}) 拆寫 Handoff Contract 逐片實作（無交棒工具則直接於當前工作階段拆片實作，嚴禁停等或要求改派；大切片優先 Model: "inherit"，備援 ${provider.fastExecutor}，無子代理工具則原地逐片實作）；含 cross-model-review 或 riskDoor one-way 另開 ${provider.reasoningVerifier}${swarmSuffix}`;
+  }
+
+  if (provider.subagentTool) {
+    return `• 執行策略 (Tier: standard Planner→Executor): 若處於 ${provider.nativeOrchestrator} 則 0 讀碼第 1 步直接交棒；一般工作階段若暴露 ${provider.subagentTool} 工具，主 Agent 完成最小規劃後優先呼叫 ${provider.fastExecutor} 執行切片實作、跨版本 Node 測試與排障以隔離終端日誌（必須將專案 Node PATH 前綴與工作區路徑完整寫入 Subagent prompt！無子代理工具才用 ${provider.directExecutor} 原地切片，嚴禁停等或要求改派）；單點驗證失敗達 2 次即停損寫入 unverified 推 review，交付須顯性揭露 assumptions/deviations/unverified。`;
   }
 
   return `• 執行策略 (Tier: standard Planner→Executor): 若具雙階段交棒工具則由 ${provider.nativeOrchestrator} 0 讀碼第 1 步直接交棒內建執行階段 (${provider.directExecutor}) 實作；無交棒工具或已在一般工作階段則直接用 ${provider.directExecutor} 原地切片（免降級，嚴禁停等或要求改派）；單階段高階模式亦可寫 Handoff Contract 派單一 ${provider.fastExecutor}（無子代理工具則原地實作），交付須顯性揭露 assumptions/deviations/unverified。`;

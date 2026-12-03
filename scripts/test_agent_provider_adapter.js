@@ -92,8 +92,11 @@ function testAgentProviderAdapter() {
 
   // 3. 驗證 formatTierStrategy 針對各平台生成能力分層策略、單行限制與動態覆寫
   // Copilot
+  assert(PROVIDER_MATRIX.copilot.subagentTool && PROVIDER_MATRIX.copilot.subagentTool.includes('runSubagent') && PROVIDER_MATRIX.copilot.subagentTool.includes('task'), 'Copilot 必須顯式定義 runSubagent / task 工具名稱');
   const copilotStandard = formatTierStrategy('standard', 'copilot');
   assert(copilotStandard.includes('Copilot Subagent'), 'Copilot standard 應包含傳統單階段降級備援 Copilot Subagent');
+  assert(copilotStandard.includes('runSubagent') && copilotStandard.includes('task'), 'Copilot standard 必須顯式點名 runSubagent / task 工具');
+  assert(copilotStandard.includes('Node PATH 前綴'), 'Copilot standard 必須要求將專案 Node PATH 前綴傳入 Subagent prompt');
   assert(copilotStandard.includes('Tier: standard Planner→Executor'), '標準策略語義應完整');
   assert(copilotStandard.includes('0 讀碼第 1 步'), 'Copilot standard 應要求 Planning 階段 0 讀碼第 1 步交棒');
   assert(copilotStandard.includes('Copilot Fast 單線程直行'), 'Copilot standard 應包含內建執行階段直行描述');
@@ -101,6 +104,7 @@ function testAgentProviderAdapter() {
   const copilotHeavy = formatTierStrategy('heavy', 'copilot');
   assert(copilotHeavy.includes('Copilot Verifier (Reasoning / 深度推理模式)'), 'Copilot heavy 應包含通用 Reasoning Verifier');
   assert(copilotHeavy.includes('Model: "inherit"'), 'Copilot heavy 應包含 Model: "inherit" 選項');
+  assert(copilotHeavy.includes('runSubagent') && copilotHeavy.includes('Node PATH 前綴'), 'Copilot heavy 應顯式指示呼叫 runSubagent 並帶入 Node PATH 前綴');
 
   // Claude Code
   const claudeStandard = formatTierStrategy('standard', 'claude');
@@ -349,11 +353,16 @@ function testAgentProviderAdapter() {
 
   console.log('  ✅ determineTaskTier 複雜任務升級為 heavy 與哨兵 Brief 行數/規範驗證通過');
 
-  // 5. 驗證 GitNexus 動態偵測與跨專案 worklog 狀態字典解析
+  // 5. 驗證 GitNexus 動態偵測、.nvm Node 環境自動配對、Worktree 門禁探測與跨專案 worklog 狀態字典解析
   const fs = require('fs');
   const os = require('os');
   const path = require('path');
-  const { detectProjectGitNexus, formatGitNexusGuidance } = require('../src/server/gitnexusDetector');
+  const {
+    detectProjectNodeEnv,
+    inspectWorkspaceHarness,
+    detectProjectGitNexus,
+    formatGitNexusGuidance
+  } = require('../src/server/gitnexusDetector');
   const { resolveWorklogStatusLabel } = require('../src/server/worklogParser');
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'td-phase1-test-'));
@@ -364,6 +373,61 @@ function testAgentProviderAdapter() {
     assert.equal(formatGitNexusGuidance(noGnProj), '', '無 GitNexus 專案不得輸出圖譜指示');
     assert.equal(resolveWorklogStatusLabel(noGnProj, 'in_progress'), 'in_progress', '預設專案維持 in_progress');
     assert.equal(resolveWorklogStatusLabel(noGnProj, 'review'), 'review', '預設專案維持 review');
+
+    // 建立模擬 ~/.nvm/versions/node 環境（含 v10.24.1、v14.21.3、v16.15.0、v24.20.0+gitnexus）
+    const mockNvmDir = path.join(tmpRoot, 'mock-nvm-versions');
+    ['v10.24.1', 'v14.21.3', 'v16.15.0', 'v22.23.2', 'v24.20.0'].forEach(ver => {
+      const binDir = path.join(mockNvmDir, ver, 'bin');
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.writeFileSync(path.join(binDir, 'node'), '#!/bin/sh\n');
+    });
+    fs.writeFileSync(path.join(mockNvmDir, 'v24.20.0', 'bin', 'gitnexus'), '#!/bin/sh\n');
+
+    // (a) 測試 .nvmrc 指定 14.20.1 時自動配對同主版號最高版本 v14.21.3
+    const legacyNodeProj = path.join(tmpRoot, 'legacy-fetnet');
+    const legacyWorktree = path.join(tmpRoot, 'legacy-fetnet-wt');
+    fs.mkdirSync(path.join(legacyNodeProj, '.gitnexus'), { recursive: true });
+    fs.writeFileSync(path.join(legacyNodeProj, '.gitnexus', 'run.cjs'), '// stub');
+    fs.writeFileSync(path.join(legacyNodeProj, '.nvmrc'), '14.20.1\n');
+    fs.mkdirSync(legacyWorktree, { recursive: true });
+    fs.writeFileSync(path.join(legacyWorktree, 'package.json'), JSON.stringify({
+      name: 'legacy-fetnet',
+      scripts: { test: 'react-scripts test' }
+    }, null, 2));
+
+    const nodeEnvRes = detectProjectNodeEnv(legacyWorktree, {
+      fallbackProjPath: legacyNodeProj,
+      nvmVersionsDir: mockNvmDir
+    });
+    assert.equal(nodeEnvRes.requiredMajor, 14, '應解析出主版號 14');
+    assert.equal(nodeEnvRes.matchedVersion, 'v14.21.3', '.nvmrc=14.20.1 應自動配對已裝同主版號 v14.21.3');
+    assert(nodeEnvRes.pathPrefix.includes('v14.21.3/bin:$PATH'), 'pathPrefix 應注入 v14.21.3/bin');
+    assert(nodeEnvRes.hint.includes('勿依賴 nvm use'), 'Node 環境配方應提醒無狀態終端勿依賴 nvm use');
+
+    // (b) 測試未安裝指定主版號（如 Node 12）時回傳 1 次停損轉 unverified 提示
+    const missingVerProj = path.join(tmpRoot, 'missing-node12');
+    fs.mkdirSync(missingVerProj, { recursive: true });
+    fs.writeFileSync(path.join(missingVerProj, '.nvmrc'), '12.18.0\n');
+    const missingEnvRes = detectProjectNodeEnv(missingVerProj, { nvmVersionsDir: mockNvmDir });
+    assert.equal(missingEnvRes.matchedVersion, '', '未安裝 v12 時 matchedVersion 應為空');
+    assert(missingEnvRes.hint.includes('unverified'), '缺對應主版號時應提示停損列 unverified');
+
+    // (c) 測試舊分支 Worktree 缺少主分支新增之 harness:check:ai script 時防跨分支搬運
+    const wtHarnessRes = inspectWorkspaceHarness(legacyWorktree, 'npm run harness:check:ai');
+    assert.equal(wtHarnessRes.exists, false, 'Worktree 無 harness:check:ai 時應回傳 exists: false');
+    assert.equal(wtHarnessRes.missingScript, 'harness:check:ai', '應精準回報缺少之 script 名稱');
+    assert.equal(wtHarnessRes.effectiveCmd, 'CI=true npm test', '有 test script 時應自動回退 CI=true npm test');
+    assert(wtHarnessRes.warning.includes('嚴禁跨分支搬運 .github/ 或改 package.json'), '警告必須嚴禁搬運 .github/ 或修改 package.json');
+
+    // (d) 測試 Worktree 無 .gitnexus 時自動回退主倉庫 .gitnexus 並配對含全域 gitnexus 之 v24.20.0
+    const wtGnInfo = detectProjectGitNexus(legacyWorktree, {
+      fallbackRepoPath: legacyNodeProj,
+      nvmVersionsDir: mockNvmDir
+    });
+    assert.equal(wtGnInfo.hasGitNexus, true, 'Worktree 應回退偵測到主倉庫 GitNexus');
+    assert.equal(wtGnInfo.usingFallbackRepo, true, '應標記 usingFallbackRepo: true');
+    assert(wtGnInfo.envPrefix.includes('v24.20.0/bin:$PATH'), 'GitNexus 應優先選取含全域 gitnexus 執行檔之 Node 20+ 版本 v24.20.0');
+    assert(wtGnInfo.repoFlag.includes(legacyNodeProj), 'Worktree 回退模式應明確指定 --repo 主倉庫路徑');
 
     const wrapperProj = path.join(tmpRoot, 'wrapper-proj');
     fs.mkdirSync(path.join(wrapperProj, '.gitnexus'), { recursive: true });
