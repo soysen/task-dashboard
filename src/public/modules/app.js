@@ -521,6 +521,8 @@ import {
     function updateAiPromptDisplay() {
       const configDir = (settings.dataDirectoryPath || settings.defaultDataDir || '~/Library/Application Support/TaskDashboard').replace(/\/+$/, '');
       const gateScriptPath = `${configDir}/watch-task-gate.js`;
+      // 無狀態終端不載入 nvm，裸 node 會 exit 127；以數值排序 (sort -V) 動態取最新 nvm Node 並前置 PATH
+      const nodeCmd = 'PATH="$(ls -d "$HOME"/.nvm/versions/node/v*/bin 2>/dev/null | sort -V | tail -n 1):$PATH" node';
 
       const targetAdapterMap = {
         antigravity: {
@@ -580,20 +582,20 @@ import {
       let promptText = '';
       if (currentDesktopAgentTarget === 'antigravity') {
         promptText = `在背景執行指令啟動哨兵待命 (0 Token，專屬認領 Antigravity 任務)：
-node "${gateScriptPath}" --agent=antigravity${tierFlag}${sharedInstructions}`;
+${nodeCmd} "${gateScriptPath}" --agent=antigravity${tierFlag}${sharedInstructions}`;
       } else if (currentDesktopAgentTarget === 'claude') {
         promptText = `使用 bash/execute_command 背景啟動哨兵待命 (0 Token，專屬認領 Claude 任務)：
-node "${gateScriptPath}" --agent=claude${tierFlag}${sharedInstructions}`;
+${nodeCmd} "${gateScriptPath}" --agent=claude${tierFlag}${sharedInstructions}`;
       } else if (currentDesktopAgentTarget === 'codex') {
         promptText = `在終端背景執行指令啟動哨兵待命 (0 Token，專屬認領 Codex 任務)：
-node "${gateScriptPath}" --agent=codex${tierFlag}${sharedInstructions}`;
+${nodeCmd} "${gateScriptPath}" --agent=codex${tierFlag}${sharedInstructions}`;
       } else if (currentDesktopAgentTarget === 'copilot') {
         promptText = `在終端背景執行指令啟動哨兵待命 (0 Token，專屬認領 Copilot 任務)：
-node "${gateScriptPath}" --agent=copilot${tierFlag}${sharedInstructions}`;
+${nodeCmd} "${gateScriptPath}" --agent=copilot${tierFlag}${sharedInstructions}`;
       } else {
         // universal
         promptText = `在終端工具背景執行以下指令啟動哨兵待命 (0 Token，通用認領所有任務)：
-node "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
+${nodeCmd} "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
       }
 
       const promptEl = document.getElementById('aiPromptTextDisplay');

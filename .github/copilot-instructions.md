@@ -18,8 +18,18 @@
 | 階層 (Tier) | 判定條件 | Copilot 調度模式 | 執行職責 |
 | :--- | :--- | :--- | :--- |
 | **`micro`** | 文案錯字、小樣式、標註 `tier:micro` | **原地執行** (Single Agent) | 原地直接修改與驗證，免啟動額外 Subagent。 |
-| **`standard`** | 一般功能開發、局部缺陷修復 | **Planner $\rightarrow$ Fast Subagent** | 主 Agent (Planner) 擬定 `build-plan.md` 的 `Handoff Contract`；指派 Fast / Balanced Subagent 依契約實作；主 Agent 驗收 Diff。 |
-| **`heavy`** | 跨模組重構、破壞性變更、`riskDoor: one-way` | **Planner $\rightarrow$ Subagent $\rightarrow$ Verifier** | 主 Agent 擬定切片契約；指派 Subagent 逐片實作；高風險單向門指派獨立 Reasoning Subagent (o1 / o3-mini) 審核。 |
+| **`standard`** | 一般功能開發、局部缺陷修復 | **Planner $\rightarrow$ Fast Subagent**（無子代理工具則原地執行） | 主 Agent (Planner) 擬定 `build-plan.md` 的 `Handoff Contract`；有子代理工具時指派 Fast / Balanced Subagent 依契約實作；主 Agent 驗收 Diff。 |
+| **`heavy`** | 跨模組重構、破壞性變更、`riskDoor: one-way` | **Planner $\rightarrow$ Subagent $\rightarrow$ Verifier**（無子代理工具則原地逐片） | 主 Agent 擬定切片契約；逐片實作；高風險單向門指派獨立 Reasoning Subagent (o1 / o3-mini) 審核。 |
+
+**三態降級原則**：micro 或當前工作階段未暴露子代理工具時，一律**原地執行**（嚴禁寫入 `pendingQuestions` 或要求改派）；僅在具備子代理工具且需隔離長測試日誌時才委派，且子代理 prompt 必帶 Node PATH 前綴與工作區路徑。子代理工具名稱依宿主而異：`task` / `autopilot`（Copilot App / CLI）、`runSubagent`（VS Code Copilot Chat Agent Mode）。
+
+### 啟動哨兵與 Node PATH
+Agent 的終端為無狀態、不載入 nvm 的子行程，裸 `node` 會 exit 127；每次呼叫都需自帶 PATH 前綴（勿硬編碼版本號，變數不跨呼叫保留）：
+```bash
+PATH="$(ls -d "$HOME"/.nvm/versions/node/v*/bin 2>/dev/null | sort -V | tail -n 1):$PATH" \
+  node "$HOME/Library/Application Support/TaskDashboard/watch-task-gate.js" --agent=copilot
+```
+哨兵須以背景模式執行；喚醒後依輸出實作，推進 review 或回寫 `executionPlan` 後才重啟（子代理運行期間嚴禁重啟）。
 
 ---
 
@@ -42,10 +52,14 @@ curl -X PUT http://localhost:3030/api/tasks/<TASK_ID> \
     "objective": "實作目標說明",
     "rootCause": "根因分析 (缺陷修復時必填)",
     "resolution": "實作與解決方案",
-    "keyChanges": ["變更檔案與說明"],
+    "keyChanges": ["路徑: 變更說明"],
     "testCommand": "npm test",
     "exitCode": 0,
-    "testSummary": "驗證命令與測試通過總結"
+    "testSummary": "驗證命令與測試通過總結",
+    "assumptions": ["假設"],
+    "deviations": ["與計劃的偏差，無則留空陣列"],
+    "unverified": ["未驗證項目，無則留空陣列"],
+    "executionLog": "執行紀錄"
   }'
 ```
 推進至 Review 並釋放認領鎖。

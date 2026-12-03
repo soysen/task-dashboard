@@ -2125,6 +2125,7 @@ assert.strictEqual(mockHtmlElement.style.fontSize, '16px', '尚未載入遠端�
   const copilotPromptOut = promptCtx.updateAiPromptDisplay();
   assert(!copilotPromptOut.includes('exit_plan_mode'), 'Copilot 待命 Prompt 不得強制要求呼叫 exit_plan_mode');
   assert(copilotPromptOut.includes('直接原地實作與驗證') && copilotPromptOut.includes('要求改派'), 'Copilot 待命 Prompt 必須指引直接原地實作並禁止要求改派');
+  assert(copilotPromptOut.includes('sort -V') && /\n[^\n]*PATH="[^\n]*node "[^"]*watch-task-gate\.js" --agent=copilot/.test(copilotPromptOut), '待命 Prompt 的哨兵指令必須帶動態 Node PATH 前綴（避免無狀態終端 exit 127）');
   console.log('  ✅ 跨平台開工/待命 Prompt 通用性與 Copilot 無 exit_plan_mode 防護測試通過');
 
   // === TASK-278: Modal 層級與 Esc 退棧、表單新建分支防呆與自動 checkout ===
