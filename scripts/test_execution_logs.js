@@ -528,6 +528,40 @@ async function main() {
     assert.equal(stoppedRes.needsHuman, true, 'needsHuman 旗標應維持 true');
     assert.equal(stoppedRes.claimedBy, null, '收斂至 needs_human 時必須清空 claimedBy 租約');
 
+    // 驗證「請 AI 再修改」(review -> in_progress) 即使帶入舊 task.claimedBy / claimedAt，後端仍必須釋放租約並讓 Copilot 哨兵立即喚醒
+    const copilotReworkTask = await (await request('/api/tasks', 'POST', {
+      title: 'Copilot 請AI再修改退回喚醒測試',
+      description: '驗證退回重做必須清除前輪認領鎖定',
+      status: 'in_progress',
+      project: 'demo',
+      assignee: 'Copilot',
+      assignedAgent: 'Copilot',
+      workspaceMode: 'in_place',
+      claimedBy: 'copilot:lease-round-1',
+      claimedAt: new Date().toISOString()
+    })).json();
+    const copilotReviewed = await (await request(`/api/tasks/${copilotReworkTask.id}`, 'PUT', {
+      status: 'review',
+      objective: '第一輪實作完成',
+      rootCause: 'test',
+      resolution: 'done',
+      keyChanges: [{ path: 'src/a.js', description: 'update' }],
+      testCommand: 'npm test',
+      exitCode: 0,
+      testSummary: 'passed'
+    })).json();
+    assert.equal(copilotReviewed.status, 'review');
+    const copilotRejected = await (await request(`/api/tasks/${copilotReworkTask.id}`, 'PUT', {
+      ...copilotReviewed,
+      status: 'in_progress',
+      feedback: '請補上邊界防呆測試'
+    })).json();
+    assert.equal(copilotRejected.status, 'in_progress', '第 1 輪退回必須切回 in_progress');
+    assert.equal(copilotRejected.fixRoundCount, 1, '第 1 輪退回 fixRoundCount 應為 1');
+    assert.equal(copilotRejected.claimedBy, null, '退回重做時必須清除前輪 claimedBy，否則 Copilot 哨兵會誤判鎖定中而無法喚醒');
+    assert.equal(copilotRejected.claimedAt, null, '退回重做時必須清除前輪 claimedAt');
+    assert.equal(copilotRejected.feedback, '請補上邊界防呆測試', '退回重做必須保留最新 feedback');
+
     // 確認哨兵 watch-task-gate.js 不會再喚醒此 needs_human 任務
     const prevGateDir = process.env.TASK_DASHBOARD_DATA_DIR;
     process.env.TASK_DASHBOARD_DATA_DIR = dataDir;

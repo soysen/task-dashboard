@@ -372,6 +372,22 @@
       outline: none !important;
     }
 
+    /* 桌面版專案列表收闔動畫與防誤觸隱藏 */
+    @media (min-width: 1024px) {
+      #sidebar {
+        transition: width 220ms ease, opacity 180ms ease, border-color 220ms ease;
+        overflow: hidden;
+      }
+      #sidebar.sidebar-collapsed {
+        width: 0 !important;
+        min-width: 0 !important;
+        border-right-width: 0 !important;
+        opacity: 0;
+        visibility: hidden;
+        pointer-events: none;
+      }
+    }
+
     /* 支援減少動態效果 (Prefers Reduced Motion) */
     @media (prefers-reduced-motion: reduce) {
       .animate-pulse, .animate-spin, .animate-bounce { animation: none !important; }

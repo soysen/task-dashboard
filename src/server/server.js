@@ -3225,6 +3225,25 @@ function runNativeFolderPicker(promptText, callback) {
         };
         delete tasks[index].resetCircuitBreaker;
 
+        // 若為人工退回重做或非 in_progress 切換進入 in_progress（且未顯式指定新的認領者），主動清除前輪殘留認領鎖定，確保「請 AI 再修改」能立即喚醒 Copilot / 哨兵
+        const hasExplicitNewClaim = (
+          data.claimedBy !== undefined &&
+          data.claimedBy !== null &&
+          String(data.claimedBy).trim() !== '' &&
+          data.claimedBy !== prevTaskBeforeUpdate.claimedBy
+        );
+        const enteredInProgressFromOtherState = prevStatus !== 'in_progress' && tasks[index].status === 'in_progress';
+        if ((isReviewRejection || enteredInProgressFromOtherState) && !hasExplicitNewClaim) {
+          tasks[index].claimedBy = null;
+          tasks[index].claimedAt = null;
+        }
+        if (isReviewRejection && !circuitBreakerTriggered) {
+          tasks[index].needsHuman = false;
+          if (data.liveStatus === undefined) {
+            tasks[index].liveStatus = null;
+          }
+        }
+
         if (data.claimedBy !== undefined && data.claimedBy !== prevTaskBeforeUpdate.claimedBy) {
           tasks[index].claimedBy = data.claimedBy || null;
           tasks[index].claimedAt = data.claimedBy ? new Date().toISOString() : null;

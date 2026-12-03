@@ -308,6 +308,25 @@ function hasRepoConflict(task, taskIndex, allTasks, projects, settings) {
   return false;
 }
 
+function normalizeSentinelProviderFamily(rawAgent) {
+  const clean = String(rawAgent || '').trim().toLowerCase();
+  if (!clean) return '';
+  if (/copilot|vscode/.test(clean)) return 'copilot';
+  if (/antigravity|\bagy\b/.test(clean)) return 'antigravity';
+  if (/claude/.test(clean)) return 'claude';
+  if (/codex/.test(clean)) return 'codex';
+  return clean;
+}
+
+function isSentinelAgentMatch(taskAgent, sentinelAgent) {
+  const cleanTask = String(taskAgent || '').trim().toLowerCase();
+  const cleanTarget = String(sentinelAgent || '').trim().toLowerCase();
+  if (!cleanTarget) return true;
+  if (!cleanTask || cleanTask === 'all' || cleanTask === 'universal') return true;
+  if (cleanTask === cleanTarget) return true;
+  return normalizeSentinelProviderFamily(cleanTask) === normalizeSentinelProviderFamily(cleanTarget);
+}
+
 function findActionableTask() {
   try {
     const dataDir = getDataDir();
@@ -345,8 +364,8 @@ function findActionableTask() {
             return false;
           }
         } else {
-          // 若任務有明確指定 agent 且不相符，跳過不認領（未指定或設為 all / universal 則通用認領）
-          if (!isGenericTaskAgent && taskAgent !== targetAgent) {
+          // 若任務有明確指定 agent 且不相符，跳過不認領（支援 Copilot / Antigravity / Claude / Codex 常見別名）
+          if (!isSentinelAgentMatch(taskAgent, targetAgent)) {
             return false;
           }
         }
@@ -808,6 +827,8 @@ module.exports = {
   determineTaskTier,
   formatWakeupBrief,
   findActionableTask,
+  isSentinelAgentMatch,
+  normalizeSentinelProviderFamily,
   hasAllowedFilesOverlap,
   hasRepoConflict,
   ensureWorktreeForSentinelTask,

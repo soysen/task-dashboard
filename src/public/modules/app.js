@@ -58,6 +58,12 @@ import {
     let initializedAttentionBaseline = false;
     let lastDockBadgeCount = -1;
     let currentAttentionToastTaskId = '';
+    const SIDEBAR_AUTO_COLLAPSE_DELAY_MS = 5000;
+    let isDesktopSidebarCollapsed = false;
+    let sidebarAutoCollapseTimer = null;
+    let sidebarAutoCollapseCancelled = false;
+    let sidebarInteractionListenersBound = false;
+    let sidebarResizeListenerBound = false;
     let dismissedAttentionSignatures = new Set();
 
     function getTaskAttentionInfo(t) {
@@ -1136,20 +1142,178 @@ node "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
     }
 
 
+    function isDesktopViewport() {
+      return typeof window !== 'undefined' && typeof window.innerWidth === 'number'
+        ? window.innerWidth >= 1024
+        : true;
+    }
+
+    function cancelSidebarAutoCollapse() {
+      if (sidebarAutoCollapseTimer) {
+        clearTimeout(sidebarAutoCollapseTimer);
+        sidebarAutoCollapseTimer = null;
+      }
+      sidebarAutoCollapseCancelled = true;
+    }
+
+    function syncSidebarToggleAccessibility() {
+      const sidebar = document.getElementById('sidebar');
+      const headerToggle = document.getElementById('headerSidebarToggle');
+      const collapseBtn = document.getElementById('btnCollapseSidebar');
+      const desktop = isDesktopViewport();
+      const isExpanded = desktop
+        ? !isDesktopSidebarCollapsed
+        : Boolean(sidebar && !sidebar.classList.contains('-translate-x-full'));
+
+      if (sidebar) {
+        sidebar.inert = desktop ? isDesktopSidebarCollapsed : false;
+      }
+
+      const actionLabel = isExpanded ? '收合專案列表' : '展開專案列表';
+      const actionTitle = `${actionLabel} (P)`;
+
+      if (headerToggle) {
+        headerToggle.setAttribute('aria-expanded', String(isExpanded));
+        headerToggle.setAttribute('aria-label', actionLabel);
+        headerToggle.setAttribute('title', actionTitle);
+        const iconName = desktop
+          ? (isExpanded ? 'panel-left-close' : 'panel-left-open')
+          : 'panel-left';
+        if (headerToggle.dataset && headerToggle.dataset.iconState !== iconName) {
+          headerToggle.dataset.iconState = iconName;
+          headerToggle.innerHTML = `<i data-lucide="${iconName}" class="w-3.5 h-3.5 sm:w-4 sm:h-4 text-indigo-600 dark:text-indigo-400 pointer-events-none"></i>`;
+          if (typeof window !== 'undefined' && window.lucide) window.lucide.createIcons();
+        }
+      }
+
+      if (collapseBtn) {
+        collapseBtn.setAttribute('aria-expanded', String(isExpanded));
+        collapseBtn.setAttribute('aria-label', actionLabel);
+        collapseBtn.setAttribute('title', actionTitle);
+      }
+    }
+
+    function applyDesktopSidebarState(collapsed) {
+      isDesktopSidebarCollapsed = Boolean(collapsed);
+      const sidebar = document.getElementById('sidebar');
+      if (sidebar) {
+        if (sidebar.classList && typeof sidebar.classList.toggle === 'function') {
+          sidebar.classList.toggle('sidebar-collapsed', isDesktopSidebarCollapsed);
+        }
+        if (sidebar.dataset) {
+          sidebar.dataset.collapsed = isDesktopSidebarCollapsed ? 'true' : 'false';
+        }
+      }
+      syncSidebarToggleAccessibility();
+    }
+
+    function collapseSidebar() {
+      cancelSidebarAutoCollapse();
+      if (isDesktopViewport()) {
+        applyDesktopSidebarState(true);
+      } else {
+        closeSidebar();
+      }
+    }
+
+    function expandSidebar() {
+      cancelSidebarAutoCollapse();
+      if (isDesktopViewport()) {
+        applyDesktopSidebarState(false);
+      } else {
+        const sidebar = document.getElementById('sidebar');
+        const backdrop = document.getElementById('sidebarBackdrop');
+        if (sidebar) sidebar.classList.remove('-translate-x-full');
+        if (backdrop) backdrop.classList.remove('hidden');
+        syncSidebarToggleAccessibility();
+      }
+    }
+
     function toggleSidebar() {
+      cancelSidebarAutoCollapse();
       const sidebar = document.getElementById('sidebar');
       const backdrop = document.getElementById('sidebarBackdrop');
-      sidebar.classList.toggle('-translate-x-full');
-      backdrop.classList.toggle('hidden');
+      if (isDesktopViewport()) {
+        if (backdrop) backdrop.classList.add('hidden');
+        applyDesktopSidebarState(!isDesktopSidebarCollapsed);
+        return;
+      }
+      if (sidebar) sidebar.classList.toggle('-translate-x-full');
+      if (backdrop) backdrop.classList.toggle('hidden');
+      syncSidebarToggleAccessibility();
     }
 
     function closeSidebar() {
-      document.getElementById('sidebar').classList.add('-translate-x-full');
-      document.getElementById('sidebarBackdrop').classList.add('hidden');
+      const sidebar = document.getElementById('sidebar');
+      const backdrop = document.getElementById('sidebarBackdrop');
+      if (sidebar) sidebar.classList.add('-translate-x-full');
+      if (backdrop) backdrop.classList.add('hidden');
+      syncSidebarToggleAccessibility();
+    }
+
+    function isProjectModalOpen() {
+      const addModal = document.getElementById('addProjectModal');
+      const projectModal = document.getElementById('projectModal');
+      return Boolean(
+        (addModal && addModal.classList && !addModal.classList.contains('hidden')) ||
+        (projectModal && projectModal.classList && !projectModal.classList.contains('hidden'))
+      );
+    }
+
+    function initSidebarAutoCollapse(delayMs = SIDEBAR_AUTO_COLLAPSE_DELAY_MS) {
+      syncSidebarToggleAccessibility();
+      const sidebar = document.getElementById('sidebar');
+      if (sidebar && !sidebarInteractionListenersBound && typeof sidebar.addEventListener === 'function') {
+        sidebarInteractionListenersBound = true;
+        ['pointerdown', 'focusin', 'keydown', 'input'].forEach((evtName) => {
+          sidebar.addEventListener(evtName, cancelSidebarAutoCollapse);
+        });
+      }
+      if (!sidebarResizeListenerBound && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        sidebarResizeListenerBound = true;
+        window.addEventListener('resize', syncSidebarToggleAccessibility);
+      }
+      if (sidebarAutoCollapseCancelled || isDesktopSidebarCollapsed || !isDesktopViewport()) {
+        return;
+      }
+      if (sidebarAutoCollapseTimer) {
+        clearTimeout(sidebarAutoCollapseTimer);
+        sidebarAutoCollapseTimer = null;
+      }
+      const waitMs = Math.max(0, Number(delayMs) || 0);
+      sidebarAutoCollapseTimer = setTimeout(() => {
+        sidebarAutoCollapseTimer = null;
+        if (sidebarAutoCollapseCancelled || isDesktopSidebarCollapsed || !isDesktopViewport()) {
+          return;
+        }
+        const activeSidebar = document.getElementById('sidebar');
+        const hasFocusInside = Boolean(
+          activeSidebar &&
+          typeof activeSidebar.contains === 'function' &&
+          typeof document !== 'undefined' &&
+          document.activeElement &&
+          activeSidebar.contains(document.activeElement)
+        );
+        if (hasFocusInside || isProjectModalOpen()) {
+          cancelSidebarAutoCollapse();
+          return;
+        }
+        const isHovered = Boolean(activeSidebar && typeof activeSidebar.matches === 'function' && activeSidebar.matches(':hover'));
+        if (isHovered && typeof activeSidebar.addEventListener === 'function') {
+          activeSidebar.addEventListener('pointerleave', () => {
+            if (!sidebarAutoCollapseCancelled && !isDesktopSidebarCollapsed && isDesktopViewport()) {
+              applyDesktopSidebarState(true);
+            }
+          }, { once: true });
+          return;
+        }
+        applyDesktopSidebarState(true);
+      }, waitMs);
     }
 
     function toggleProjectExpand(projId, event) {
       if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+      if (typeof cancelSidebarAutoCollapse === 'function') cancelSidebarAutoCollapse();
       if (!projId || projId === 'ALL') {
         setExpandedProjectId(null);
       } else {
@@ -1159,6 +1323,7 @@ node "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
     }
 
     function filterByProject(projId) {
+      if (typeof cancelSidebarAutoCollapse === 'function') cancelSidebarAutoCollapse();
       const targetProj = projId || 'ALL';
       if (targetProj === 'ALL') {
         setExpandedProjectId(null);
@@ -1410,6 +1575,7 @@ node "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
 
     function openAddProjectModal(event, defaultTab = 'clone') {
       if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+      if (typeof cancelSidebarAutoCollapse === 'function') cancelSidebarAutoCollapse();
       const modal = document.getElementById('addProjectModal');
       if (!modal) {
         chooseFolderNative(event);
@@ -1837,6 +2003,7 @@ node "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
     function initApp() {
       initTheme();
       initFontSize();
+      initSidebarAutoCollapse();
       loadData();
       initSortable();
       fetchInspectionStatus(false);
@@ -1940,6 +2107,11 @@ export {
   openGitSettingsFromHelp,
   toggleSidebar,
   closeSidebar,
+  collapseSidebar,
+  expandSidebar,
+  cancelSidebarAutoCollapse,
+  initSidebarAutoCollapse,
+  applyDesktopSidebarState,
   toggleProjectExpand,
   filterByProject,
   deleteProject,
@@ -2026,6 +2198,8 @@ if (typeof window !== "undefined") {
   window.openGitSettingsFromHelp = openGitSettingsFromHelp;
   window.toggleSidebar = toggleSidebar;
   window.closeSidebar = closeSidebar;
+  window.collapseSidebar = collapseSidebar;
+  window.expandSidebar = expandSidebar;
   window.toggleProjectExpand = toggleProjectExpand;
   window.filterByProject = filterByProject;
   window.deleteProject = deleteProject;

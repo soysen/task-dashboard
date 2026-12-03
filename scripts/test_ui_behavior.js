@@ -2340,6 +2340,249 @@ assert.strictEqual(mockHtmlElement.style.fontSize, '16px', '尚未載入遠端�
   console.log('  ✅ TASK-278 Modal 層級、Esc 退棧與表單新建分支防呆測試通過');
   }
 
+  // ---------------------------------------------------------------------------
+  // TASK-280: 專案列表可收合與開啟一段時間後自動收合
+  // ---------------------------------------------------------------------------
+  {
+    const styleSource = fs.readFileSync(path.join(__dirname, '../src/public/style.css'), 'utf8');
+    const appSource = fs.readFileSync(path.join(__dirname, '../src/public/modules/app.js'), 'utf8');
+    assert(htmlContent.includes('id="btnCollapseSidebar"') && htmlContent.includes('onclick="collapseSidebar()"'), 'index.html 必須包含桌面版專案列表收合按鈕 #btnCollapseSidebar');
+    assert(htmlContent.includes('id="headerSidebarToggle"') && !/id="headerSidebarToggle"[^>]*lg:hidden/.test(htmlContent), '#headerSidebarToggle 必須在桌面與行動版皆可操作以供收合後重新展開');
+    assert(htmlContent.includes('aria-controls="sidebar"'), '收合／展開按鈕必須標示 aria-controls="sidebar"');
+    assert(styleSource.includes('#sidebar.sidebar-collapsed'), 'style.css 必須定義 #sidebar.sidebar-collapsed 桌面收合樣式');
+    assert(appSource.includes('window.collapseSidebar = collapseSidebar;') && appSource.includes('window.expandSidebar = expandSidebar;'), 'app.js 必須掛載 collapseSidebar 與 expandSidebar 至 window');
+
+    function makeElementMock(initialClasses = []) {
+      const classes = new Set(initialClasses);
+      const attrs = {};
+      const listeners = {};
+      return {
+        dataset: {},
+        inert: false,
+        innerHTML: '',
+        classList: {
+          add: (...items) => items.forEach(c => classes.add(c)),
+          remove: (...items) => items.forEach(c => classes.delete(c)),
+          toggle: (c, force) => {
+            if (typeof force === 'boolean') {
+              if (force) classes.add(c);
+              else classes.delete(c);
+              return force;
+            }
+            if (classes.has(c)) {
+              classes.delete(c);
+              return false;
+            }
+            classes.add(c);
+            return true;
+          },
+          contains: (c) => classes.has(c)
+        },
+        setAttribute: (k, v) => { attrs[k] = String(v); },
+        getAttribute: (k) => attrs[k],
+        addEventListener: (evt, fn) => {
+          listeners[evt] = listeners[evt] || [];
+          listeners[evt].push(fn);
+        },
+        dispatchEvent: (evtName) => {
+          (listeners[evtName] || []).forEach(fn => fn());
+        },
+        contains: () => false,
+        matches: () => false
+      };
+    }
+
+    function createSidebarTestContext(innerWidth = 1280) {
+      const sidebar = makeElementMock(['-translate-x-full']);
+      const backdrop = makeElementMock(['hidden']);
+      const headerToggle = makeElementMock([]);
+      const collapseBtn = makeElementMock([]);
+      const resizeListeners = [];
+      let timerIdSeq = 0;
+      const scheduledTimers = new Map();
+      let lucideCreateCount = 0;
+
+      const ctx = vm.createContext({
+        console,
+        window: {
+          innerWidth,
+          lucide: { createIcons: () => { lucideCreateCount += 1; } },
+          addEventListener: (evt, fn) => { if (evt === 'resize') resizeListeners.push(fn); }
+        },
+        document: {
+          activeElement: null,
+          getElementById: (id) => {
+            if (id === 'sidebar') return sidebar;
+            if (id === 'sidebarBackdrop') return backdrop;
+            if (id === 'headerSidebarToggle') return headerToggle;
+            if (id === 'btnCollapseSidebar') return collapseBtn;
+            return null;
+          }
+        },
+        setTimeout: (fn, ms) => {
+          const id = ++timerIdSeq;
+          scheduledTimers.set(id, { fn, ms });
+          return id;
+        },
+        clearTimeout: (id) => {
+          scheduledTimers.delete(id);
+        }
+      });
+
+      const sidebarFns = [
+        'isDesktopViewport',
+        'cancelSidebarAutoCollapse',
+        'syncSidebarToggleAccessibility',
+        'applyDesktopSidebarState',
+        'collapseSidebar',
+        'expandSidebar',
+        'toggleSidebar',
+        'closeSidebar',
+        'isProjectModalOpen',
+        'initSidebarAutoCollapse'
+      ].map(actualFunction).join('\n');
+
+      vm.runInContext(
+        `const SIDEBAR_AUTO_COLLAPSE_DELAY_MS = 5000;\n` +
+        `let isDesktopSidebarCollapsed = false;\n` +
+        `let sidebarAutoCollapseTimer = null;\n` +
+        `let sidebarAutoCollapseCancelled = false;\n` +
+        `let sidebarInteractionListenersBound = false;\n` +
+        `let sidebarResizeListenerBound = false;\n` +
+        sidebarFns,
+        ctx
+      );
+
+      return {
+        ctx,
+        sidebar,
+        backdrop,
+        headerToggle,
+        collapseBtn,
+        scheduledTimers,
+        getLucideCreateCount: () => lucideCreateCount,
+        flushTimers: () => {
+          const entries = [...scheduledTimers.entries()];
+          scheduledTimers.clear();
+          entries.forEach(([, t]) => t.fn());
+        }
+      };
+    }
+
+    // 1. 桌面版手動收合、展開與 closeSidebar 不影響桌面收合狀態
+    const desktopTest = createSidebarTestContext(1280);
+    desktopTest.ctx.initSidebarAutoCollapse();
+    assert.strictEqual(desktopTest.scheduledTimers.size, 1, '桌面版啟動時應排程一次性自動收合定時器');
+    assert.strictEqual(desktopTest.headerToggle.getAttribute('aria-expanded'), 'true', '初始狀態應標示 aria-expanded=true');
+
+    desktopTest.ctx.closeSidebar();
+    assert.strictEqual(desktopTest.sidebar.classList.contains('sidebar-collapsed'), false, 'closeSidebar() 僅關閉行動版抽屜，不應收合桌面版專案列表');
+
+    desktopTest.ctx.collapseSidebar();
+    assert.strictEqual(desktopTest.sidebar.classList.contains('sidebar-collapsed'), true, 'collapseSidebar() 應加上 sidebar-collapsed class');
+    assert.strictEqual(desktopTest.sidebar.dataset.collapsed, 'true', '收合後 dataset.collapsed 應為 true');
+    assert.strictEqual(desktopTest.sidebar.inert, true, '收合後 sidebar 必須設為 inert 以移出鍵盤焦點順序');
+    assert.strictEqual(desktopTest.headerToggle.getAttribute('aria-expanded'), 'false', '收合後 aria-expanded 應更新為 false');
+    assert.strictEqual(desktopTest.headerToggle.dataset.iconState, 'panel-left-open', '收合後切換按鈕圖示應更新為 panel-left-open');
+    assert(desktopTest.getLucideCreateCount() >= 1, '切換圖示後應呼叫 lucide.createIcons()');
+    assert.strictEqual(desktopTest.scheduledTimers.size, 0, '手動收合應取消待執行之自動收合定時器');
+
+    desktopTest.ctx.toggleSidebar();
+    assert.strictEqual(desktopTest.sidebar.classList.contains('sidebar-collapsed'), false, 'toggleSidebar() 應重新展開專案列表');
+    assert.strictEqual(desktopTest.sidebar.inert, false, '展開後 sidebar.inert 應恢復為 false');
+    assert.strictEqual(desktopTest.headerToggle.getAttribute('aria-expanded'), 'true', '展開後 aria-expanded 應為 true');
+
+    // 手動展開後再呼叫 initSidebarAutoCollapse 也不得再次自動收合
+    desktopTest.ctx.initSidebarAutoCollapse();
+    assert.strictEqual(desktopTest.scheduledTimers.size, 0, '使用者手動切換後不得再次啟動自動收合定時器');
+
+    // 2. 打開 app 後一段時間自動收合 (One-shot Auto-Collapse)
+    const autoCollapseTest = createSidebarTestContext(1280);
+    autoCollapseTest.ctx.initSidebarAutoCollapse();
+    assert.strictEqual(autoCollapseTest.scheduledTimers.size, 1, '應建立自動收合定時器');
+    const [timerEntry] = [...autoCollapseTest.scheduledTimers.values()];
+    assert.strictEqual(timerEntry.ms, 5000, '預設自動收合延遲應為 5000ms');
+    autoCollapseTest.flushTimers();
+    assert.strictEqual(autoCollapseTest.sidebar.classList.contains('sidebar-collapsed'), true, '時間到達後應自動收合專案列表');
+    assert.strictEqual(autoCollapseTest.sidebar.inert, true, '自動收合後應設為 inert');
+    assert.strictEqual(autoCollapseTest.headerToggle.getAttribute('aria-expanded'), 'false', '自動收合後切換按鈕 aria-expanded 應為 false');
+
+    // 3. 使用者於自動收合前與專案列表互動 (pointerdown / focusin) 應取消自動收合
+    const interactionTest = createSidebarTestContext(1280);
+    interactionTest.ctx.initSidebarAutoCollapse();
+    assert.strictEqual(interactionTest.scheduledTimers.size, 1);
+    interactionTest.sidebar.dispatchEvent('pointerdown');
+    assert.strictEqual(interactionTest.scheduledTimers.size, 0, '在專案列表點擊互動時應立即取消自動收合定時器');
+    interactionTest.flushTimers();
+    assert.strictEqual(interactionTest.sidebar.classList.contains('sidebar-collapsed'), false, '取消後不得再自動收合');
+
+    // 4. 行動版視窗 (< 1024px) 維持抽屜切換行為且不啟動桌面自動收合
+    const mobileTest = createSidebarTestContext(768);
+    mobileTest.ctx.initSidebarAutoCollapse();
+    assert.strictEqual(mobileTest.scheduledTimers.size, 0, '行動版視窗不應排程桌面自動收合');
+    mobileTest.ctx.toggleSidebar();
+    assert.strictEqual(mobileTest.sidebar.classList.contains('-translate-x-full'), false, '行動版 toggleSidebar() 應開啟抽屜');
+    assert.strictEqual(mobileTest.backdrop.classList.contains('hidden'), false, '行動版開啟抽屜應顯示 backdrop');
+    mobileTest.ctx.closeSidebar();
+    assert.strictEqual(mobileTest.sidebar.classList.contains('-translate-x-full'), true, '行動版 closeSidebar() 應關閉抽屜');
+
+    console.log('  ✅ TASK-280 專案列表可收合與開啟後自動收合測試通過');
+  }
+
+  // ---------------------------------------------------------------------------
+  // TASK-279 Feedback: 「請 AI 再修改」退回時必須清除前輪認領鎖定並支持 Dock 按鈕載入狀態
+  // ---------------------------------------------------------------------------
+  {
+    const rejectPayloads = [];
+    const dockRejectBtn = { disabled: false, innerHTML: '請 AI 再修改', classList: { add: () => {}, remove: () => {} } };
+    const landSubmitBtn = { disabled: false, classList: { add: () => {}, remove: () => {} } };
+    const rejectCtx = vm.createContext({
+      tasks: [{
+        id: 'TASK-281',
+        title: 'Copilot test task',
+        status: 'review',
+        assignee: 'Copilot',
+        assignedAgent: 'Copilot',
+        claimedBy: 'copilot:lease-old',
+        claimedAt: '2026-12-03T03:18:48.134Z',
+        liveStatus: { text: 'running' }
+      }],
+      settings: { dataDirectoryPath: '' },
+      navigator: {},
+      withButtonLoading: async (btn, _label, fn) => {
+        if (btn) btn.disabled = true;
+        try { return await fn(); } finally { if (btn) btn.disabled = false; }
+      },
+      showToast: () => {},
+      closeModal: () => {},
+      loadData: async () => {},
+      console,
+      document: {
+        getElementById: (id) => {
+          if (id === 'formTaskId') return { value: 'TASK-281' };
+          if (id === 'formFeedback') return { value: '請修正 Copilot 觸發問題' };
+          if (id === 'btnDockRejectTask') return dockRejectBtn;
+          if (id === 'btnLandPanelSubmit') return landSubmitBtn;
+          return null;
+        }
+      },
+      fetch: async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        rejectPayloads.push(body);
+        return { ok: true, json: async () => ({ ...body }) };
+      }
+    });
+    vm.runInContext(actualFunction('rejectTaskWithFeedback'), rejectCtx);
+    await rejectCtx.rejectTaskWithFeedback({ currentTarget: dockRejectBtn });
+    assert.strictEqual(rejectPayloads.length, 1, 'rejectTaskWithFeedback 應發送 PUT 請求');
+    assert.strictEqual(rejectPayloads[0].status, 'in_progress', '退回狀態應為 in_progress');
+    assert.strictEqual(rejectPayloads[0].feedback, '請修正 Copilot 觸發問題', '退回請求應帶入 feedback');
+    assert.strictEqual(rejectPayloads[0].claimedBy, null, '退回請求必須明確清空 claimedBy 防止 Copilot 哨兵誤判鎖定');
+    assert.strictEqual(rejectPayloads[0].claimedAt, null, '退回請求必須明確清空 claimedAt');
+    assert.strictEqual(rejectPayloads[0].liveStatus, null, '退回請求必須清空殘留 liveStatus');
+    console.log('  ✅ TASK-279 Feedback: 「請 AI 再修改」清除認領鎖定與 Dock 按鈕狀態測試通過');
+  }
+
   console.log('🎉 所有前端核心互動邏輯與防禦機制測試通過！\n');
 })().catch(err => {
   console.error(err);

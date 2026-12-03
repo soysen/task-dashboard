@@ -585,6 +585,79 @@ async function run() {
       const s4Woke = s4Out.includes('WAKEUP_TRIGGERED') && s4Out.includes(raceTaskId);
       assert(s3Woke !== s4Woke, `兩支哨兵不可同時喚醒同一張任務 (s3Woke=${s3Woke}, s4Woke=${s4Woke})`);
       console.log('  ✅ [Step 10 - Sentinel Dedup] 單例防重、--replace 優雅接管、Lease 續存與原子搶單鎖驗證通過\n');
+
+      // 11. 驗證 Copilot 代理別名配對與「請 AI 再修改」退回後立即喚醒
+      console.log('Step 11: 驗證 Copilot 哨兵別名配對與「請 AI 再修改」退回喚醒...');
+      const { isSentinelAgentMatch } = require('./watch-task-gate');
+      assert.equal(isSentinelAgentMatch('Copilot', 'copilot'), true);
+      assert.equal(isSentinelAgentMatch('GitHub Copilot', 'copilot'), true);
+      assert.equal(isSentinelAgentMatch('VS Code Copilot', 'vscode-copilot'), true);
+      assert.equal(isSentinelAgentMatch('Antigravity', 'copilot'), false);
+
+      const copilotCreateRes = await httpRequest({
+        hostname: '127.0.0.1',
+        port: PORT,
+        path: '/api/tasks',
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      }, {
+        title: 'Copilot 請 AI 再修改喚醒回歸測試',
+        project: 'task-dashboard',
+        status: 'in_progress',
+        assignedAgent: 'Copilot',
+        assignee: 'Copilot',
+        claimedBy: 'copilot:lease-prev-round',
+        claimedAt: new Date().toISOString()
+      });
+      assert.equal(copilotCreateRes.status, 201);
+      const copilotTask = copilotCreateRes.data;
+
+      const copilotReviewRes = await httpRequest({
+        hostname: '127.0.0.1',
+        port: PORT,
+        path: `/api/tasks/${copilotTask.id}`,
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' }
+      }, {
+        status: 'review',
+        forceReview: true,
+        executionLog: 'Command: npm test\nExit Code: 0\nPASS'
+      });
+      assert.equal(copilotReviewRes.status, 200);
+
+      const copilotRejectRes = await httpRequest({
+        hostname: '127.0.0.1',
+        port: PORT,
+        path: `/api/tasks/${copilotTask.id}`,
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' }
+      }, {
+        ...copilotReviewRes.data,
+        status: 'in_progress',
+        feedback: '請補上錯誤處理'
+      });
+      assert.equal(copilotRejectRes.status, 200);
+      assert.equal(copilotRejectRes.data.claimedBy, null, '退回重做必須清除前輪 claimedBy 鎖定');
+
+      // 標記 raceTask 為 done 以避免搶單干擾，再啟動 --agent=copilot 哨兵驗證立即喚醒
+      await httpRequest({
+        hostname: '127.0.0.1',
+        port: PORT,
+        path: `/api/tasks/${raceTaskId}`,
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' }
+      }, { status: 'done' });
+
+      const copilotSentinelRun = spawnSync('node', [gateScriptPath, '--agent=copilot'], {
+        env,
+        encoding: 'utf8',
+        timeout: 8000
+      });
+      assert.equal(copilotSentinelRun.status, 0, `Copilot 哨兵應以 exit 0 喚醒，實際: ${copilotSentinelRun.status} (${copilotSentinelRun.stderr})`);
+      const copilotSentinelOut = copilotSentinelRun.stdout || '';
+      assert(copilotSentinelOut.includes('WAKEUP_IMMEDIATE') && copilotSentinelOut.includes(copilotTask.id), 'Copilot 哨兵在退回重做後必須立即喚醒該任務');
+      assert(copilotSentinelOut.includes('請補上錯誤處理'), 'Copilot 哨兵喚醒輸出必須包含最高優先 Feedback');
+      console.log('  ✅ [Step 11 - Copilot Reject Wakeup] Copilot 代理別名與「請 AI 再修改」退回喚醒驗證通過\n');
     } finally {
       for (const p of spawnedProcs) {
         try { if (p && p.exitCode === null) p.kill('SIGKILL'); } catch (e) {}

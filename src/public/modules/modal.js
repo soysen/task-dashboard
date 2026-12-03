@@ -1892,10 +1892,11 @@ import { initReviewLandPanel } from "./reviewLandStudio.js";
       const task = tasks.find(t => t.id === id);
       if (!task) return;
 
-      const btnReject = document.getElementById('btnRejectTask');
+      const btnReject = (event && event.currentTarget) || document.getElementById('btnDockRejectTask') || document.getElementById('btnRejectTask');
       const btnApprove = document.getElementById('btnApproveTask');
       const btnSubmit = document.getElementById('btnSubmitTask');
-      [btnApprove, btnSubmit].filter(Boolean).forEach(b => { b.disabled = true; b.classList.add('opacity-50', 'pointer-events-none'); });
+      const btnLandSubmit = document.getElementById('btnLandPanelSubmit');
+      [btnApprove, btnSubmit, btnLandSubmit].filter(Boolean).forEach(b => { b.disabled = true; b.classList.add('opacity-50', 'pointer-events-none'); });
 
       await withButtonLoading(btnReject, '退回中...', async () => {
         const configDir = (settings.dataDirectoryPath || settings.defaultDataDir || 'data').replace(/\/+$/, '');
@@ -1919,6 +1920,9 @@ import { initReviewLandPanel } from "./reviewLandStudio.js";
               ...task,
               status: 'in_progress',
               feedback: feedback,
+              claimedBy: null,
+              claimedAt: null,
+              liveStatus: null,
               modifiedFiles: [],
               diff: '',
               diffPath: '',
@@ -1944,7 +1948,7 @@ import { initReviewLandPanel } from "./reviewLandStudio.js";
         }
       });
 
-      [btnApprove, btnSubmit].filter(Boolean).forEach(b => { b.disabled = false; b.classList.remove('opacity-50', 'pointer-events-none'); });
+      [btnApprove, btnSubmit, btnLandSubmit].filter(Boolean).forEach(b => { b.disabled = false; b.classList.remove('opacity-50', 'pointer-events-none'); });
     }
 
     async function submitTaskForReview(id, event) {
