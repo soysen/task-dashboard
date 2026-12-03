@@ -58,6 +58,7 @@ const {
   withRepoMergeLock,
   createTaskWorktree,
   removeTaskWorktree,
+  linkWorktreeNodeModules,
   mergeTaskWorktree,
   checkTaskBaseDrift,
   mergeFeatureBranch,
@@ -123,6 +124,7 @@ function prepareTaskWorkspaceOnStart(projPath, task, allTasks = []) {
       return { queued: false, blockedByTaskId: null, worktreeCreated: false };
     }
     if (task.worktreePath && fs.existsSync(task.worktreePath)) {
+      linkWorktreeNodeModules(cleanRepo, task.worktreePath);
       if (!task.branchName) task.branchName = `td/${task.id}`;
       if (!task.baseBranch || !task.targetBranch || !task.baseCommit) {
         const info = getGitBranchInfo(cleanRepo);

@@ -716,8 +716,27 @@ try {
   const branches = execSync("git branch", { cwd: tempRepo, encoding: "utf8" });
   assert(!branches.includes("td/" + taskId), "Worktree 專屬分支必須已被刪除清理");
 
-  console.log("    ✅ TD-H5 Git Worktree 隔離生命週期與主工作區無污染驗證通過");
+  // 2b. 測試主倉庫含 node_modules（且 .gitignore 僅寫 node_modules/ 斜線結尾）時自動安全掛載與卸載
+  fs.writeFileSync(path.join(tempRepo, ".gitignore"), "node_modules/\n");
+  execSync("git add .gitignore && git commit -q -m \"chore: ignore node_modules dir\"", { cwd: tempRepo });
+  fs.mkdirSync(path.join(tempRepo, "node_modules", "demo-pkg"), { recursive: true });
+  fs.writeFileSync(path.join(tempRepo, "node_modules", "demo-pkg", "index.js"), "module.exports = 42;\n");
+
+  const wtNm = createTaskWorktree(tempRepo, "TASK-TEST-WT-NM");
+  const wtNmLink = path.join(wtNm.worktreePath, "node_modules");
+  assert(fs.lstatSync(wtNmLink).isSymbolicLink(), "新建 Worktree 應自動掛載主倉庫 node_modules 符號連結");
+  assert.equal(require(path.join(wtNmLink, "demo-pkg")), 42, "Worktree 內必須可直接解析主倉庫 node_modules 套件");
+  assert.equal(execSync("git status --porcelain", { cwd: wtNm.worktreePath, encoding: "utf8" }).trim(), "", "斜線結尾 .gitignore 下 Worktree git status 必須零污染（不誤報 ?? node_modules）");
+  execSync("git add -A", { cwd: wtNm.worktreePath });
+  assert.equal(execSync("git status --porcelain", { cwd: wtNm.worktreePath, encoding: "utf8" }).trim(), "", "git add -A 不得將 node_modules symlink 納入暫存");
+
+  removeTaskWorktree(tempRepo, "TASK-TEST-WT-NM");
+  assert(!fs.existsSync(wtNm.worktreePath), "TASK-TEST-WT-NM Worktree 目錄應已移除");
+  assert(fs.existsSync(path.join(tempRepo, "node_modules", "demo-pkg", "index.js")), "移除 Worktree 後主倉庫實體 node_modules 內容必須 100% 完好無損");
+
+  console.log("    ✅ TD-H5 Git Worktree 隔離生命週期、node_modules 自動掛載與主工作區無污染驗證通過");
 } finally {
+  try { fs.rmSync(tempRepo + ".worktrees", { recursive: true, force: true }); } catch (e) {}
   fs.rmSync(tempRepo, { recursive: true, force: true });
 }
 })();

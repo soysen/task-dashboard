@@ -884,6 +884,107 @@ function withRepoMergeLock(repoPath, fn) {
  * @param {Object} [options]
  * @returns {{ worktreePath: string, branchName: string, baseBranch: string, baseCommit: string }}
  */
+function isGitPathIgnored(cwd, relPath) {
+  try {
+    execFileSync('git', ['-C', cwd, 'check-ignore', '-q', relPath], {
+      stdio: 'ignore',
+      timeout: 3000
+    });
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function ensureNodeModulesExcludedInCommonGitDir(cleanRepo) {
+  try {
+    let commonDir = execFileSync('git', ['-C', cleanRepo, 'rev-parse', '--git-common-dir'], {
+      encoding: 'utf8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'ignore']
+    }).trim();
+    if (!commonDir) return;
+    if (!path.isAbsolute(commonDir)) {
+      commonDir = path.resolve(cleanRepo, commonDir);
+    }
+    const infoDir = path.join(commonDir, 'info');
+    if (!fs.existsSync(infoDir)) {
+      fs.mkdirSync(infoDir, { recursive: true });
+    }
+    const excludeFile = path.join(infoDir, 'exclude');
+    const existing = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, 'utf8') : '';
+    const lines = existing.split(/\r?\n/).map(s => s.trim());
+    if (!lines.includes('/node_modules') && !lines.includes('node_modules')) {
+      const prefix = existing && !existing.endsWith('\n') ? '\n' : '';
+      fs.appendFileSync(excludeFile, `${prefix}/node_modules\n`, 'utf8');
+    }
+  } catch (e) {}
+}
+
+/**
+ * 移除 Worktree 前優先安全卸載 node_modules 符號連結本身，確保絕不觸及主倉庫實體依賴內容
+ */
+function unlinkWorktreeNodeModules(worktreePath) {
+  if (!worktreePath) return false;
+  const destNm = path.join(worktreePath, 'node_modules');
+  try {
+    const st = fs.lstatSync(destNm);
+    if (st.isSymbolicLink()) {
+      fs.unlinkSync(destNm);
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
+/**
+ * 若主倉庫具備實體 node_modules，為隔離 Worktree 建立符號連結並確保被 Git 忽略（處理 node_modules/ 斜線規則）
+ */
+function linkWorktreeNodeModules(repoPath, worktreePath) {
+  if (!repoPath || !worktreePath) return false;
+  const cleanRepo = path.resolve(repoPath);
+  const cleanWt = path.resolve(worktreePath);
+  if (cleanRepo === cleanWt || !fs.existsSync(cleanWt)) return false;
+
+  const srcNm = path.join(cleanRepo, 'node_modules');
+  if (!fs.existsSync(srcNm)) return false;
+  try {
+    if (!fs.statSync(srcNm).isDirectory()) return false;
+  } catch (e) {
+    return false;
+  }
+
+  const destNm = path.join(cleanWt, 'node_modules');
+  try {
+    const st = fs.lstatSync(destNm);
+    if (st.isSymbolicLink()) {
+      if (fs.existsSync(destNm)) {
+        if (!isGitPathIgnored(cleanWt, 'node_modules')) {
+          ensureNodeModulesExcludedInCommonGitDir(cleanRepo);
+        }
+        return true;
+      }
+      fs.unlinkSync(destNm);
+    } else {
+      return true;
+    }
+  } catch (e) {}
+
+  try {
+    fs.symlinkSync(srcNm, destNm, 'dir');
+    if (!isGitPathIgnored(cleanWt, 'node_modules')) {
+      ensureNodeModulesExcludedInCommonGitDir(cleanRepo);
+      if (!isGitPathIgnored(cleanWt, 'node_modules')) {
+        fs.unlinkSync(destNm);
+        return false;
+      }
+    }
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 function createTaskWorktree(repoPath, taskId, options = {}) {
   if (!repoPath || !fs.existsSync(repoPath) || !fs.existsSync(path.join(repoPath, '.git'))) {
     throw new Error('目標路徑非 Git 儲存庫，無法建立 Worktree: ' + repoPath);
@@ -902,7 +1003,8 @@ function createTaskWorktree(repoPath, taskId, options = {}) {
     }).trim();
   } catch (e) {}
 
-  // 1. 防禦性清理：prune 與刪除同名殘留分支/目錄
+  // 1. 防禦性清理：先卸載舊有 node_modules symlink，再 prune 與刪除同名殘留分支/目錄
+  unlinkWorktreeNodeModules(worktreePath);
   try { execSync('git -C "' + cleanRepo + '" worktree prune', { encoding: 'utf8', timeout: 5000, stdio: 'ignore' }); } catch (e) {}
   try {
     if (fs.existsSync(worktreePath)) {
@@ -926,6 +1028,9 @@ function createTaskWorktree(repoPath, taskId, options = {}) {
     stdio: 'ignore'
   });
 
+  // 3. 若主倉庫具備實體 node_modules，自動安全掛載至 Worktree 供測試與打包直接使用
+  linkWorktreeNodeModules(cleanRepo, worktreePath);
+
   return { worktreePath, branchName, baseBranch, baseCommit };
 }
 
@@ -943,6 +1048,8 @@ function removeTaskWorktree(repoPath, taskId, branchOrOptions = '') {
   const customWorktreePath = (typeof branchOrOptions === 'object' && branchOrOptions && branchOrOptions.worktreePath) || '';
   const worktreePath = customWorktreePath || `${cleanRepo}.worktrees/${taskId}`;
   const branchName = customBranchName || `td/${taskId}`;
+
+  unlinkWorktreeNodeModules(worktreePath);
 
   try {
     execSync('git -C "' + cleanRepo + '" worktree remove --force "' + worktreePath + '"', {
@@ -2081,6 +2188,8 @@ module.exports = {
   withRepoMergeLock,
   createTaskWorktree,
   removeTaskWorktree,
+  linkWorktreeNodeModules,
+  unlinkWorktreeNodeModules,
   mergeTaskWorktree,
   checkTaskBaseDrift,
   mergeFeatureBranch,

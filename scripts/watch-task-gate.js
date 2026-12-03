@@ -687,10 +687,91 @@ function formatWakeupBrief(task, triggerType = 'WAKEUP_TRIGGERED', runtimeAgentO
     `================================================================================`;
 }
 
+function unlinkWorktreeNodeModulesSafe(worktreePath) {
+  if (!worktreePath) return;
+  const destNm = path.join(worktreePath, 'node_modules');
+  try {
+    if (fs.lstatSync(destNm).isSymbolicLink()) {
+      fs.unlinkSync(destNm);
+    }
+  } catch (e) {}
+}
+
+function linkWorktreeNodeModulesSafe(cleanRepo, worktreePath) {
+  if (!cleanRepo || !worktreePath || !fs.existsSync(worktreePath)) return false;
+  const srcNm = path.join(cleanRepo, 'node_modules');
+  if (!fs.existsSync(srcNm)) return false;
+  try {
+    if (!fs.statSync(srcNm).isDirectory()) return false;
+  } catch (e) {
+    return false;
+  }
+  const destNm = path.join(worktreePath, 'node_modules');
+  try {
+    const st = fs.lstatSync(destNm);
+    if (st.isSymbolicLink()) {
+      if (fs.existsSync(destNm)) return true;
+      fs.unlinkSync(destNm);
+    } else {
+      return true;
+    }
+  } catch (e) {}
+
+  const isIgnored = () => {
+    try {
+      execFileSync('git', ['-C', worktreePath, 'check-ignore', '-q', 'node_modules'], { stdio: 'ignore', timeout: 3000 });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  };
+
+  try {
+    fs.symlinkSync(srcNm, destNm, 'dir');
+    if (!isIgnored()) {
+      try {
+        let commonDir = execFileSync('git', ['-C', cleanRepo, 'rev-parse', '--git-common-dir'], {
+          encoding: 'utf8',
+          timeout: 3000,
+          stdio: ['ignore', 'pipe', 'ignore']
+        }).trim();
+        if (commonDir) {
+          if (!path.isAbsolute(commonDir)) commonDir = path.resolve(cleanRepo, commonDir);
+          const infoDir = path.join(commonDir, 'info');
+          if (!fs.existsSync(infoDir)) fs.mkdirSync(infoDir, { recursive: true });
+          const excludeFile = path.join(infoDir, 'exclude');
+          const existing = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, 'utf8') : '';
+          const lines = existing.split(/\r?\n/).map(s => s.trim());
+          if (!lines.includes('/node_modules') && !lines.includes('node_modules')) {
+            const prefix = existing && !existing.endsWith('\n') ? '\n' : '';
+            fs.appendFileSync(excludeFile, `${prefix}/node_modules\n`, 'utf8');
+          }
+        }
+      } catch (_) {}
+      if (!isIgnored()) {
+        fs.unlinkSync(destNm);
+        return false;
+      }
+    }
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 function ensureWorktreeForSentinelTask(task) {
   try {
     if (!task || task.workspaceMode !== 'worktree') return null;
+
+    const dataDir = getDataDir();
+    const projFile = path.join(dataDir, 'projects.json');
+    const projs = fs.existsSync(projFile) ? readJsonSafe(projFile, []) : [];
+    const p = Array.isArray(projs) ? projs.find(item => item && item.id === task.project) : null;
+    const projPath = p && p.path ? p.path : '';
+    const cleanRepo = projPath ? String(projPath).replace(/\/+$/, '') : '';
+
     if (task.worktreePath && fs.existsSync(task.worktreePath)) {
+      if (cleanRepo) linkWorktreeNodeModulesSafe(cleanRepo, task.worktreePath);
       return {
         worktreePath: task.worktreePath,
         branchName: task.branchName || `td/${task.id}`,
@@ -700,13 +781,6 @@ function ensureWorktreeForSentinelTask(task) {
       };
     }
 
-    const dataDir = getDataDir();
-    const projFile = path.join(dataDir, 'projects.json');
-    if (!fs.existsSync(projFile)) return null;
-    const projs = JSON.parse(fs.readFileSync(projFile, 'utf8'));
-    const p = Array.isArray(projs) ? projs.find(item => item && item.id === task.project) : null;
-    const projPath = p && p.path ? p.path : '';
-    const cleanRepo = projPath ? String(projPath).replace(/\/+$/, '') : '';
     if (!cleanRepo || !fs.existsSync(cleanRepo) || !fs.existsSync(path.join(cleanRepo, '.git'))) {
       return null;
     }
@@ -739,6 +813,7 @@ function ensureWorktreeForSentinelTask(task) {
     const worktreePath = `${cleanRepo}.worktrees/${task.id}`;
     const branchName = `td/${task.id}`;
 
+    unlinkWorktreeNodeModulesSafe(worktreePath);
     try {
       execFileSync('git', ['-C', cleanRepo, 'worktree', 'prune'], { encoding: 'utf8', timeout: 5000, stdio: 'ignore' });
     } catch (e) {}
@@ -764,6 +839,7 @@ function ensureWorktreeForSentinelTask(task) {
       timeout: 15000,
       stdio: 'ignore'
     });
+    linkWorktreeNodeModulesSafe(cleanRepo, worktreePath);
 
     task.worktreePath = worktreePath;
     task.branchName = branchName;
