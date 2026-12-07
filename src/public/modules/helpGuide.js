@@ -41,7 +41,7 @@ const HOTSPOT_DETAILS = {
       summary: "頂部藍色「開工引擎」選單整合兩套驅動模式，無須手動反覆貼上任務內容。",
       steps: [
         "Desktop AI 哨兵：支援 Antigravity、Claude、Codex、Copilot 與 Tier 分流（全部 / 輕量快速單 / 重型專線），以 FSEvents 0 Token 待命並在任務進進行中時自動喚醒。",
-        "本機 CLI Agent：可配置 hermes、agy、claude 等指令，卡片拖入「進行中」即自動執行並依 Diff 提煉 Commit Message。"
+        "本機 CLI Agent：可配置 copilot、hermes、agy、claude 等指令，卡片拖入「進行中」即自動執行並依 Diff 提煉 Commit Message。"
       ],
       tip: "選單右上角「立即同步」可主動對齊本地狀態與工作區進度。",
       action: { type: "engine", label: "開啟開工引擎選單" }

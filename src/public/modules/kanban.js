@@ -333,7 +333,7 @@ import {
                 const percent = (prog && prog.total > 0) ? Math.round((prog.completed / prog.total) * 100) : 0;
                 const statusText = (t.queueState && t.queueState.blockedByTaskId)
                   ? `排隊等待 ${escapeHtml(t.queueState.blockedByTaskId)}`
-                  : (settings.enableCliAgent ? `CLI (${escapeHtml(settings.cliCommand || 'hermes')}) 執行中` : 'AI 輪巡中');
+                  : (settings.enableCliAgent ? `CLI (${escapeHtml(settings.cliCommand || 'copilot')}) 執行中` : 'AI 輪巡中');
                 return `
                   <div class="td-surface-panel rounded-lg px-2 py-1.5 space-y-1 text-[10px] text-slate-700 dark:text-slate-200">
                     <div class="flex items-center justify-between gap-1.5">

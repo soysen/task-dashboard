@@ -2584,6 +2584,22 @@ assert.strictEqual(mockHtmlElement.style.fontSize, '16px', '尚未載入遠端�
     console.log('  ✅ TASK-279 Feedback: 「請 AI 再修改」清除認領鎖定與 Dock 按鈕狀態測試通過');
   }
 
+  // 驗證 TASK-286: CLI 開工引擎快速預設按鈕與 window 掛載
+  {
+    const cliInputEl = { value: 'hermes', focused: false, focus() { this.focused = true; } };
+    const presetCtx = vm.createContext({
+      document: {
+        getElementById: id => (id === 'settingCliCommand' ? cliInputEl : null)
+      }
+    });
+    vm.runInContext(actualFunction('selectCliCommandPreset'), presetCtx);
+    presetCtx.selectCliCommandPreset('copilot --autopilot');
+    assert.strictEqual(cliInputEl.value, 'copilot --autopilot', 'selectCliCommandPreset 應將預設值寫入 settingCliCommand');
+    assert.strictEqual(cliInputEl.focused, true, 'selectCliCommandPreset 應自動聚焦輸入框');
+    assert(modulesContent.includes('window.selectCliCommandPreset = selectCliCommandPreset;'), 'selectCliCommandPreset 必須掛載至 window 避免 WebView ReferenceError');
+    console.log('  ✅ TASK-286: Copilot CLI 快速預設與 window 掛載測試通過');
+  }
+
   console.log('🎉 所有前端核心互動邏輯與防禦機制測試通過！\n');
 })().catch(err => {
   console.error(err);

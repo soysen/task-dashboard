@@ -1,6 +1,6 @@
 {
   "enableCliAgent": false,
-  "cliCommand": "hermes",
+  "cliCommand": "copilot",
   "defaultProject": "task-dashboard",
   "autoTriggerOnInProgress": true,
   "plainLanguageWithTerms": true,

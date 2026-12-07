@@ -393,7 +393,7 @@ import {
         if (cliEl) cliEl.checked = !!settings.enableCliAgent;
         if (autoEl) autoEl.checked = settings.autoTriggerOnInProgress !== false;
         if (autoCommitEl) autoCommitEl.checked = settings.autoCommitGen !== false;
-        if (cliCmdEl && !cliCmdEl.value) cliCmdEl.value = settings.cliCommand || 'hermes';
+        if (cliCmdEl && !cliCmdEl.value) cliCmdEl.value = settings.cliCommand || 'copilot';
         renderCliAgentBadge();
 
         const pathDisplay = document.getElementById('settingConfigPathDisplay');
@@ -464,7 +464,7 @@ import {
 
     function renderCliAgentBadge() {
       const isCli = !!settings.enableCliAgent;
-      const cmd = settings.cliCommand || 'hermes';
+      const cmd = settings.cliCommand || 'copilot';
       const isOffline = apiFailStreak >= 2;
       const activeSentinels = Array.isArray(settings.activeSentinels) ? settings.activeSentinels : [];
 
@@ -671,7 +671,7 @@ ${nodeCmd} "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
     async function toggleCliAgent(enabled) {
       setSettings({ ...settings, enableCliAgent: enabled });
       const cliCmdEl = document.getElementById('settingCliCommand');
-      const cliCmd = (cliCmdEl ? cliCmdEl.value.trim() : '') || settings.cliCommand || 'hermes';
+      const cliCmd = (cliCmdEl ? cliCmdEl.value.trim() : '') || settings.cliCommand || 'copilot';
       const autoTriggerEl = document.getElementById('settingAutoTrigger');
       const autoTrigger = autoTriggerEl ? autoTriggerEl.checked : (settings.autoTriggerOnInProgress !== false);
 
@@ -692,7 +692,7 @@ ${nodeCmd} "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
         // 同步 UI 狀態
         renderCliAgentBadge();
         
-        showToast(enabled ? ` CLI Agent 自動開工已啟用 (${settings.cliCommand || 'hermes'})！` : ' Desktop AI 輪巡模式已啟用');
+        showToast(enabled ? ` CLI Agent 自動開工已啟用 (${settings.cliCommand || 'copilot'})！` : ' Desktop AI 輪巡模式已啟用');
       } catch (err) {
         console.error('Failed to update settings:', err);
         showToast(`設定變更失敗: ${err.message}`);
@@ -732,6 +732,14 @@ ${nodeCmd} "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
       if (window.lucide) lucide.createIcons();
     }
 
+    function selectCliCommandPreset(cmd) {
+      const cliCmdEl = document.getElementById('settingCliCommand');
+      if (cliCmdEl && cmd) {
+        cliCmdEl.value = cmd;
+        cliCmdEl.focus();
+      }
+    }
+
     function toggleEnginePopover(e) {
       if (e) {
         e.stopPropagation();
@@ -750,7 +758,7 @@ ${nodeCmd} "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
       const popover = document.getElementById('enginePopover');
       if (!popover) return;
       const cliCmdEl = document.getElementById('settingCliCommand');
-      if (cliCmdEl) cliCmdEl.value = settings.cliCommand || 'hermes';
+      if (cliCmdEl) cliCmdEl.value = settings.cliCommand || 'copilot';
       const autoEl = document.getElementById('settingAutoTrigger');
       if (autoEl) autoEl.checked = settings.autoTriggerOnInProgress !== false;
       const autoCommitEl = document.getElementById('settingAutoCommitGen');
@@ -770,7 +778,7 @@ ${nodeCmd} "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
       const btn = event ? event.currentTarget : document.getElementById('btnSaveCliSettings');
       await withButtonLoading(btn, '儲存中...', async () => {
         const cliCmdEl = document.getElementById('settingCliCommand');
-        const cliCmd = (cliCmdEl ? cliCmdEl.value.trim() : '') || settings.cliCommand || 'hermes';
+        const cliCmd = (cliCmdEl ? cliCmdEl.value.trim() : '') || settings.cliCommand || 'copilot';
         const autoEl = document.getElementById('settingAutoTrigger');
         const autoTrigger = autoEl ? autoEl.checked : (settings.autoTriggerOnInProgress !== false);
         const autoCommitEl = document.getElementById('settingAutoCommitGen');
@@ -1110,7 +1118,7 @@ ${nodeCmd} "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
       const btn = event ? event.currentTarget : document.getElementById('btnSaveSettings');
       await withButtonLoading(btn, '儲存中...', async () => {
         const cliCmdEl = document.getElementById('settingCliCommand');
-        const cliCmd = (cliCmdEl ? cliCmdEl.value.trim() : '') || settings.cliCommand || 'hermes';
+        const cliCmd = (cliCmdEl ? cliCmdEl.value.trim() : '') || settings.cliCommand || 'copilot';
         const autoEl = document.getElementById('settingAutoTrigger');
         const autoTrigger = autoEl ? autoEl.checked : (settings.autoTriggerOnInProgress !== false);
         const plainLangEl = document.getElementById('settingPlainLanguageWithTerms');
@@ -2251,4 +2259,5 @@ if (typeof window !== "undefined") {
   window.openAttentionToastTask = openAttentionToastTask;
   window.dismissAttentionToast = dismissAttentionToast;
   window.openTaskFromNativeNotification = openTaskFromNativeNotification;
+  window.selectCliCommandPreset = selectCliCommandPreset;
 }

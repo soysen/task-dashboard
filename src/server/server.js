@@ -255,10 +255,12 @@ function prepareTaskWorkspaceOnStart(projPath, task, allTasks = []) {
   return { queued: false, blockedByTaskId: null, worktreeCreated: false };
 }
 const {
+  DEFAULT_CLI_COMMAND,
   recordCliRun,
   getCliRunsToday,
   killProcessTree,
   cleanupAllCliProcesses,
+  resolveCliInvocation,
   buildCliCommand
 } = require('./services/cliRunner');
 const {
@@ -599,7 +601,58 @@ print(json.dumps(results))
     }
   }
 
-  // 2. Claude Code 專屬適配器：掃描 ~/.claude/ 或正則提取
+  // 2. GitHub Copilot CLI 專屬適配器：優先擷取 --resume=<uuid>，備援查詢 ~/.copilot/session-store.db
+  if (binName.includes('copilot')) {
+    const resumeMatch = (liveOutputBuffer || '').match(/copilot\s+--resume=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/i);
+    if (resumeMatch) {
+      updateTaskConversationId(taskId, resumeMatch[1]);
+      return;
+    }
+    const copilotDbPath = path.join(USER_HOME, '.copilot', 'session-store.db');
+    if (fs.existsSync(copilotDbPath)) {
+      const startIso = startTime > 0 ? new Date(startTime - 15000).toISOString() : '';
+      const targetCwd = projPath || '';
+      const pyCopilot = `
+import sqlite3, os, json
+db = os.path.expanduser("~/.copilot/session-store.db")
+if not os.path.exists(db):
+    exit(0)
+conn = sqlite3.connect(db, timeout=2)
+cur = conn.cursor()
+target_id = ${JSON.stringify(taskId)}
+target_cwd = ${JSON.stringify(targetCwd)}
+start_iso = ${JSON.stringify(startIso)}
+cur.execute("""
+    SELECT s.id FROM sessions s
+    JOIN turns t ON s.id = t.session_id
+    WHERE t.user_message LIKE ?
+    ORDER BY s.updated_at DESC LIMIT 1
+""", (f"%[{target_id}]%",))
+row = cur.fetchone()
+if not row and start_iso and target_cwd:
+    cur.execute("""
+        SELECT id FROM sessions
+        WHERE cwd = ? AND created_at >= ?
+        ORDER BY updated_at DESC LIMIT 1
+    """, (target_cwd, start_iso))
+    row = cur.fetchone()
+conn.close()
+if row:
+    print(json.dumps({"sid": row[0]}))
+`;
+      exec(`python3 -c ${JSON.stringify(pyCopilot)}`, { timeout: 3000 }, (err, stdout) => {
+        if (!err && stdout && stdout.trim()) {
+          try {
+            const parsed = JSON.parse(stdout.trim());
+            if (parsed && parsed.sid) updateTaskConversationId(taskId, parsed.sid);
+          } catch (e) {}
+        }
+      });
+      return;
+    }
+  }
+
+  // 3. Claude Code 專屬適配器：掃描 ~/.claude/ 或正則提取
   if (binName.includes('claude')) {
     const claudeMatch = (liveOutputBuffer || '').match(/(?:Session ID|session_id|session)\s*[:=]\s*([a-zA-Z0-9_-]{6,64})/i);
     if (claudeMatch) {
@@ -674,7 +727,7 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
       const fallbackResult = formatCommitMessageFromSkill(projPath, task, diffContent, mergedModified);
 
       const agentPrompt = buildCommitAgentPrompt(projPath, task, diffContent, mergedModified, commitSkill);
-      const rawCliCmd = (settings.cliCommand || 'hermes').trim();
+      const rawCliCmd = (settings.cliCommand || DEFAULT_CLI_COMMAND).trim();
       const cliCommand = `${rawCliCmd} "${fallbackResult.message}"`;
 
       // 若使用者未啟用 CLI Agent 或執行指令不可用，直接使用強化版 Diff 推導回傳
@@ -706,28 +759,7 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
       }
 
       // 啟用 CLI Agent: 啟動獨立 CLI 行程執行 Prompt
-      let bin = rawCliCmd.split(/\s+/)[0];
-      let args = [];
-
-      if (bin === 'hermes' || bin.endsWith('/hermes')) {
-        const candidates = [
-          USER_HOME + '/.local/bin/hermes',
-          '/opt/homebrew/bin/hermes',
-          '/usr/local/bin/hermes',
-          'hermes'
-        ];
-        for (const c of candidates) {
-          if (fs.existsSync(c)) { bin = c; break; }
-        }
-        args = ['--yolo', '-z', agentPrompt];
-      } else if (bin === 'claude' || bin.endsWith('/claude')) {
-        args = ['-p', agentPrompt];
-      } else if (bin === 'agy' || bin.endsWith('/agy')) {
-        args = [agentPrompt];
-      } else {
-        bin = 'bash';
-        args = ['-c', buildCliCommand(rawCliCmd, agentPrompt)];
-      }
+      const { bin, args } = resolveCliInvocation(rawCliCmd, agentPrompt, { mode: 'commit' });
 
       let cliOutput = '';
       let isDone = false;
@@ -926,7 +958,7 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
   const nodeEnv = effectiveCliDir ? detectProjectNodeEnv(effectiveCliDir, { fallbackProjPath: projPath }) : null;
   const nodeEnvGuidance = (nodeEnv && nodeEnv.hint) ? `• 【${nodeEnv.hint}】\n` : '';
 
-  const rawCliCmd = (settings.cliCommand || 'hermes').trim();
+  const rawCliCmd = (settings.cliCommand || DEFAULT_CLI_COMMAND).trim();
   const cliProviderMatch = rawCliCmd.match(/\b(copilot|claude|codex|antigravity|agy)\b/i);
   const cliProviderHint = cliProviderMatch ? cliProviderMatch[1].toLowerCase() : null;
 
@@ -963,28 +995,13 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
 
   const customEnv = buildCustomEnv(effectiveCliDir);
 
-  // 解析 CLI 指令與參數
-  let bin = rawCliCmd.split(/\s+/)[0];
-  let args = [];
-
-  if (bin === 'hermes' || bin.endsWith('/hermes')) {
-    const candidates = [USER_HOME + '/.local/bin/hermes',
-      '/opt/homebrew/bin/hermes',
-      '/usr/local/bin/hermes',
-      'hermes'
-    ];
-    for (const c of candidates) {
-      if (fs.existsSync(c)) { bin = c; break; }
-    }
-    args = ['--yolo', '-z', promptText];
-  } else if (bin === 'claude' || bin.endsWith('/claude')) {
-    args = ['-p', promptText];
-  } else if (bin === 'agy' || bin.endsWith('/agy')) {
-    args = [promptText];
-  } else {
-    bin = 'bash';
-    args = ['-c', buildCliCommand(rawCliCmd, promptText)];
-  }
+  // 解析 CLI 指令與參數 (統一透過 resolveCliInvocation 支援 copilot / hermes / claude / agy / 自訂)
+  const { bin, args } = resolveCliInvocation(rawCliCmd, promptText, {
+    mode: 'task',
+    taskId: task.id,
+    taskTitle: task.title,
+    resumeSessionId: (settings.enableCliResume && task.conversationId) ? task.conversationId : ''
+  });
 
   // 設定負責人為 CLI
   task.assignee = 'CLI';
@@ -1342,11 +1359,12 @@ function reconcileTasks() {
     }
   });
 
-  // 自動為未綁定 conversationId 的 CLI 任務進行 Hermes SQLite 比對與標籤對齊
+  // 自動為未綁定 conversationId 的 CLI 任務進行 Session 資料庫比對與標籤對齊
+  const configuredCliBin = (readSettings().cliCommand || DEFAULT_CLI_COMMAND).trim().split(/\s+/)[0];
   tasks.filter(t => !t.conversationId && (t.assignee === 'CLI' || t.status !== 'todo')).forEach(t => {
     const proj = projects.find(p => p.id === t.project);
     const projPath = proj ? proj.path : path.join(PROJECTS_ROOT, t.project || '');
-    captureAndTagCliSession('hermes', t.id, t.title, projPath, 0, '');
+    captureAndTagCliSession(configuredCliBin, t.id, t.title, projPath, 0, '');
   });
 }
 
@@ -4057,7 +4075,8 @@ function runNativeFolderPicker(promptText, callback) {
           const subject = task.commitMessage.subject;
           const body = task.commitMessage.body || '';
           const agentPrompt = `請依據專案技能「${commitSkill ? commitSkill.label : 'git-workflow-and-versioning'}」之 Conventional Commit 規範，完成以下任務的提交：\n\n- 專案路徑: ${projPath}\n- 任務 ID: ${task.id}\n- 任務標題: ${task.title}\n- 建議 Commit 標題: ${subject}\n\n建議內文：\n${body || '- (依實際異動補充)'}\n\n請執行必要驗證並完成 git commit。`;
-          const cliCommand = `agy "依據專案技能 ${commitSkill ? commitSkill.label : 'git-workflow-and-versioning'} 規範提交 commit: ${subject}"`;
+          const hintCliCmd = (readSettings().cliCommand || DEFAULT_CLI_COMMAND).trim();
+          const cliCommand = buildCliCommand(hintCliCmd, `依據專案技能 ${commitSkill ? commitSkill.label : 'git-workflow-and-versioning'} 規範提交 commit: ${subject}`);
 
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
@@ -4078,7 +4097,7 @@ function runNativeFolderPicker(promptText, callback) {
         }
 
         const settings = readSettings();
-        const rawCliCmd = (settings.cliCommand || 'hermes').trim();
+        const rawCliCmd = (settings.cliCommand || DEFAULT_CLI_COMMAND).trim();
 
         // 若啟用本機 CLI Agent 且未禁止 CLI，嘗試以 CLI Agent 根據實際 diff 產出
         if (settings.enableCliAgent && bodyData.useCli !== false) {
@@ -4086,18 +4105,7 @@ function runNativeFolderPicker(promptText, callback) {
           const resolutionStr = task.resolution || '無';
           const cliPrompt = `請分析專案 ${task.project} 當前 Git Diff、結構化改動與技能規範，產出符合 Conventional Commit 的 Commit Message。格式第一行必須為「type(scope): subject」，接著空一行，隨後為條列式說明（以 - 開頭）。請只輸出 Commit Message 本身：\n\n【重要原則】：即使任務包含多次 Feedback 修訂，Commit 主旨 (subject) 必須嚴格基於任務原始主軸（標題: ${task.title}），內文 (body) 則綜合全量實際異動項目與歷次修訂成果，嚴禁將主旨退化為單一局部 feedback 的微調！嚴禁填入空泛通用罐頭字串，必須反映實質代碼變更！\n\n【任務資訊】\nID: ${task.id}\n標題: ${task.title}\n需求: ${task.description || '無'}\n解決方案概述: ${resolutionStr}\n\n【結構化改動要點】\n${keyChangesStr}\n\n【異動檔案】\n${mergedModified.join(', ')}\n\n【Git Diff】\n${(diffContent || '').slice(0, 6000)}`;
 
-          let bin = rawCliCmd.split(/\s+/)[0];
-          let args = [];
-          if (bin === 'hermes' || bin.endsWith('/hermes')) {
-            args = ['--yolo', '-z', cliPrompt];
-          } else if (bin === 'claude' || bin.endsWith('/claude')) {
-            args = ['-p', cliPrompt];
-          } else if (bin === 'agy' || bin.endsWith('/agy')) {
-            args = [cliPrompt];
-          } else {
-            bin = 'bash';
-            args = ['-c', buildCliCommand(rawCliCmd, cliPrompt)];
-          }
+          const { bin, args } = resolveCliInvocation(rawCliCmd, cliPrompt, { mode: 'commit' });
 
           let cliOutput = '';
           try {
@@ -4138,7 +4146,7 @@ function runNativeFolderPicker(promptText, callback) {
           }
 
           const agentPrompt = `請依據專案技能「${skillName || 'git-workflow-and-versioning'}」之 Conventional Commit 規範，完成以下任務的提交：\n\n- 專案路徑: ${projPath}\n- 任務 ID: ${task.id}\n- 任務標題: ${task.title}\n- 建議 Commit 標題: ${subject}\n\n建議內文：\n${body || '- (依實際異動補充)'}\n\n請執行必要驗證並完成 git commit。`;
-          const cliCommand = `agy "依據專案技能 ${skillName || 'git-workflow-and-versioning'} 規範提交 commit: ${subject}"`;
+          const cliCommand = buildCliCommand(rawCliCmd, `依據專案技能 ${skillName || 'git-workflow-and-versioning'} 規範提交 commit: ${subject}`);
 
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({

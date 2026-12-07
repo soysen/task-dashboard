@@ -41,7 +41,7 @@ function checkConfigIntegrity(settings) {
 function readSettings() {
   let settings = {
     enableCliAgent: false,
-    cliCommand: 'agy',
+    cliCommand: 'copilot',
     defaultProject: 'task-dashboard',
     autoTriggerOnInProgress: true,
     plainLanguageWithTerms: true,

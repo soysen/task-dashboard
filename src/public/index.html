@@ -227,13 +227,21 @@
                   <span class="text-[10px] font-mono bg-indigo-600/15 text-indigo-700 dark:text-indigo-300 px-2 py-0.5 rounded-full font-bold">已啟用</span>
                 </div>
 
-                <div class="space-y-1">
+                <div class="space-y-1.5">
                   <div class="flex items-center justify-between">
                     <label class="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">CLI 執行指令 (Command)</label>
-                    <span class="text-[10px] text-slate-400">支援 hermes, agy, claude 等</span>
+                    <span class="text-[10px] text-slate-400">支援 copilot, hermes, agy, claude 等</span>
                   </div>
-                  <input type="text" id="settingCliCommand" placeholder="例如: hermes 或 agy 或 claude -p {prompt}" class="w-full h-8 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-3 text-xs text-slate-900 dark:text-slate-200 focus:outline-none focus:border-indigo-500 font-mono">
-                  <p class="text-[10px] text-slate-500 dark:text-slate-400">輸入 <code class="text-indigo-500 font-mono">hermes</code> 會自動適配為 <code class="text-indigo-500 font-mono">hermes -z {prompt}</code>，亦可自訂佔位符 <code class="text-indigo-500 font-mono">{prompt}</code>。</p>
+                  <input type="text" id="settingCliCommand" placeholder="例如: copilot 或 copilot --model gpt-5.3-codex 或 hermes" class="w-full h-8 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-3 text-xs text-slate-900 dark:text-slate-200 focus:outline-none focus:border-indigo-500 font-mono">
+                  <div class="flex flex-wrap items-center gap-1">
+                    <span class="text-[10px] text-slate-400 mr-0.5">快速預設：</span>
+                    <button type="button" onclick="selectCliCommandPreset('copilot')" class="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[10px] font-mono text-indigo-600 dark:text-indigo-300 hover:border-indigo-400 transition">copilot</button>
+                    <button type="button" onclick="selectCliCommandPreset('copilot --autopilot')" class="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[10px] font-mono text-slate-600 dark:text-slate-300 hover:border-indigo-400 transition">copilot --autopilot</button>
+                    <button type="button" onclick="selectCliCommandPreset('hermes')" class="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[10px] font-mono text-slate-600 dark:text-slate-300 hover:border-indigo-400 transition">hermes</button>
+                    <button type="button" onclick="selectCliCommandPreset('claude')" class="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[10px] font-mono text-slate-600 dark:text-slate-300 hover:border-indigo-400 transition">claude</button>
+                    <button type="button" onclick="selectCliCommandPreset('agy')" class="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[10px] font-mono text-slate-600 dark:text-slate-300 hover:border-indigo-400 transition">agy</button>
+                  </div>
+                  <p class="text-[10px] text-slate-500 dark:text-slate-400">輸入 <code class="text-indigo-500 font-mono">copilot</code> 會自動適配為非互動全權限模式（<code class="text-indigo-500 font-mono">-p {prompt} --allow-all --no-ask-user --trust-folder</code>），亦可附加 <code class="text-indigo-500 font-mono">--model</code> 或自訂 <code class="text-indigo-500 font-mono">{prompt}</code>。</p>
                 </div>
 
                 <div class="flex items-center justify-between pt-1 border-t border-indigo-100 dark:border-indigo-900/40">
