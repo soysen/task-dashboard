@@ -3,6 +3,7 @@ const os = require('os');
 const path = require('path');
 const { exec, execSync, execFile, execFileSync } = require('child_process');
 const { promisify } = require('util');
+const { syncWorktreeHookAssets, commitWithHookRetry } = require('./promptWorkspace');
 
 const execFileAsync = promisify(execFile);
 
@@ -1058,6 +1059,7 @@ function createTaskWorktree(repoPath, taskId, options = {}) {
 
   // 3. 若主倉庫具備實體 node_modules，自動安全掛載至 Worktree 供測試與打包直接使用
   linkWorktreeNodeModules(cleanRepo, worktreePath);
+  syncWorktreeHookAssets(cleanRepo, worktreePath);
 
   return { worktreePath, branchName, baseBranch, baseCommit };
 }
@@ -1225,9 +1227,17 @@ async function mergeTaskWorktree(options = {}) {
     if (wtStatus.length > 0 || hasPendingMerge) {
       try {
         execFileSync('git', ['-C', worktreePath, 'add', '-A'], { env: customEnv, timeout: 10000, stdio: 'ignore' });
-        const commitArgs = ['-C', worktreePath, 'commit', '-m', defaultSubject];
+        const commitArgs = ['-m', defaultSubject];
         if (defaultBody) commitArgs.push('-m', defaultBody);
-        execFileSync('git', commitArgs, { encoding: 'utf8', env: customEnv, timeout: 30000 });
+        const commitRes = commitWithHookRetry(cleanRepo, worktreePath, commitArgs, customEnv);
+        if (!commitRes.ok) {
+          return {
+            success: false,
+            merged: false,
+            status: commitRes.hookBlocked ? 'pre_commit_failed' : 'commit_failed',
+            error: `${commitRes.hookBlocked ? 'Worktree 提交遭 pre-commit 阻斷' : 'Worktree 暫存變更提交失敗'}: ${commitRes.output}`
+          };
+        }
       } catch (commitErr) {
         const errOut = [commitErr.stderr, commitErr.stdout, commitErr.message].filter(Boolean).join('\n');
         return {
@@ -1412,9 +1422,19 @@ async function mergeTaskWorktree(options = {}) {
       }).trim();
 
       if (stagedChanges.length > 0) {
-        const squashArgs = ['-C', worktreePath, 'commit', '-m', defaultSubject];
+        const squashArgs = ['-m', defaultSubject];
         if (defaultBody) squashArgs.push('-m', defaultBody);
-        execFileSync('git', squashArgs, { encoding: 'utf8', env: customEnv, timeout: 30000 });
+        const squashRes = commitWithHookRetry(cleanRepo, worktreePath, squashArgs, customEnv);
+        if (!squashRes.ok) {
+          return {
+            success: false,
+            merged: false,
+            status: squashRes.hookBlocked ? 'pre_commit_failed' : 'commit_failed',
+            baseBranch,
+            branchName,
+            error: `${squashRes.hookBlocked ? 'Worktree Squash 提交遭 pre-commit 阻斷' : 'Worktree Squash 提交失敗'}: ${squashRes.output}`
+          };
+        }
         finalSha = execFileSync('git', ['-C', worktreePath, 'rev-parse', '--verify', 'HEAD'], {
           encoding: 'utf8',
           env: customEnv,

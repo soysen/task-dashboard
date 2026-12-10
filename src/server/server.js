@@ -997,7 +997,7 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
       '2. Clarification & Plan (待確認階段): ' + (hasGrillMe ? '依 grill-me 原則先盤點未決邊界；' : '') + '若遇規格模糊或需拍板事項，請呼叫 PUT http://localhost:3030/api/tasks/' + task.id + ' 寫入 pendingQuestions（含題目、選項與 recommended 推薦項，維持 status: "in_progress"）；若規格明確則產出完整執行計劃並回寫 executionPlan（維持 status: "in_progress"、requiresConfirmation: true），嚴禁實作或推進至 review。\n'
     : '1. Pre-Flight: 優先滿足 Feedback，檢閱規範並執行前置驗證（' + harnessCmd + '）；若需求包含【最新需求覆蓋】，其內容具備最高優先權，衝突處一律覆蓋舊有描述；面對 > 500 行大檔嚴禁整檔閱讀，必須以 grep-n 先定位後切片 30-50 行，檢索上限 2 次避免 Loop。\n' +
       '2. Implementation & Self-Audit: 遵循專案架構最小範圍實作並補齊測試，嚴禁跨專案副作用或跨分支搬運 .github/ 湊門禁；完成修改後必須實際執行專案驗證（' + harnessCmd + ' / 單元測試）並依 code-review-and-quality 五維框架（正確性、可讀性、架構、安全性、效能/大檔防過載）完成自我審查；遇原生編譯或未啟動服務等環境阻塞試 1 次即停損列 unverified；若遇業務規格模糊或需拍板事項，請呼叫 PUT http://localhost:3030/api/tasks/' + task.id + ' 寫入 pendingQuestions（維持 in_progress），等待使用者確認後接續（工具差異一律原地直行，嚴禁停等或要求改派）。\n' +
-      '3. Review Promotion: 必須先確認測試與 Pre-Commit 預檢（' + (hasPreCommitHook(promptRoot) ? '專案具備 pre-commit hook，必須先執行通過' : '若專案具備 pre-commit hook 必須先執行通過') + '）皆取得 Exit Code 0，再收集全量 diff、產出 commitMessage ({ subject, body }) 並顯性揭露 assumptions/deviations/unverified，方可推進至 review 並清空 feedback。\n';
+      '3. Review Promotion: 必須先確認測試與 Pre-Commit 預檢（' + (hasPreCommitHook(promptRoot) ? '專案具備 pre-commit hook，必須先於工作目錄執行 `git -C "' + promptRoot + '" hook run pre-commit`（或專案等效驗證）並取得 Exit Code 0；若 Hook 失敗（含 husky 缺 .husky/_/husky.sh、node 版本不符、Hook 自動修正檔案），須先修復再重跑，禁止 --no-verify 繞過' : '若專案具備 pre-commit hook 必須先執行通過') + '）皆取得 Exit Code 0，再收集全量 diff、產出 commitMessage ({ subject, body }) 並顯性揭露 assumptions/deviations/unverified，方可推進至 review 並清空 feedback。\n';
 
   const promptText = '【任務開工】[' + task.id + '] ' + task.title + '\n' +
     '• 專案: ' + task.project + ' (' + projPath + ')' + (promptRoot !== projPath ? ' | Worktree 工作目錄: ' + promptRoot : '') + ' | 驗證: ' + harnessCmd + '\n' +
@@ -1466,7 +1466,7 @@ function executeProjectCommit(projPath, task, customData = {}) {
 
   // 建立包含完整 PATH 的 custom env
   const commitEnv = {
-    ...buildCustomEnv(),
+    ...buildCustomEnv(projPath),
     TASK_ID: task.id || ''
   };
   const getHeadCommit = () => {
@@ -3832,7 +3832,7 @@ function runNativeFolderPicker(promptText, callback) {
 
       try {
         if (isGitRepo) {
-          const customEnv = buildCustomEnv();
+          const customEnv = buildCustomEnv(projPath);
           const effectiveWorktreePath = task.worktreePath || `${projPath.replace(/\/+$/, '')}.worktrees/${taskId}`;
           const hasPhysicalWorktree = Boolean(effectiveWorktreePath && fs.existsSync(effectiveWorktreePath));
           const wtUntouched = hasPhysicalWorktree ? isWorktreeUntouched(projPath, effectiveWorktreePath, task, customEnv) : true;
