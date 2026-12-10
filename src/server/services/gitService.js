@@ -21,72 +21,100 @@ function collectGitDiff(projPath, customEnv, callback, options = {}) {
     return callback([], '');
   }
 
-  const collectCommittedRangeDiff = () => {
-    const baseRef = options && (options.baseCommit || options.baseBranch);
-    if (!baseRef) return callback([], '');
+  const rawBaseRef = options && (options.baseCommit || options.baseBranch)
+    ? String(options.baseCommit || options.baseBranch).trim()
+    : '';
+  let validBaseRef = '';
+  if (rawBaseRef) {
     try {
-      const filesRaw = execFileSync('git', ['-C', projPath, 'diff', '--name-only', `${baseRef}..HEAD`], {
+      execFileSync('git', ['-C', projPath, 'rev-parse', '--verify', rawBaseRef], {
+        env: customEnv, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore']
+      });
+      validBaseRef = rawBaseRef;
+    } catch (e) {
+      validBaseRef = '';
+    }
+  }
+
+  execFile('git', ['-C', projPath, 'status', '--porcelain', '-uall'], {
+    env: customEnv, timeout: 10000, maxBuffer: 20 * 1024 * 1024
+  }, (statusErr, statusStdout) => {
+    const statusEntries = (!statusErr && statusStdout) ? parsePorcelainStatus(statusStdout) : [];
+    const untrackedPaths = statusEntries.filter(e => e.isUntracked).map(e => e.path);
+
+    let trackedRef = validBaseRef;
+    if (!trackedRef) {
+      try {
+        execFileSync('git', ['-C', projPath, 'rev-parse', '--verify', 'HEAD'], {
+          env: customEnv, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore']
+        });
+        trackedRef = 'HEAD';
+      } catch (e) {
+        trackedRef = '';
+      }
+    }
+
+    const collectUntrackedAndFinish = (trackedFiles, trackedDiff) => {
+      const mergedFiles = [];
+      const seen = new Set();
+      for (const f of trackedFiles) {
+        if (f && !seen.has(f)) { seen.add(f); mergedFiles.push(f); }
+      }
+      for (const f of statusEntries.map(e => e.path)) {
+        if (f && !seen.has(f)) { seen.add(f); mergedFiles.push(f); }
+      }
+
+      let diffResult = (trackedDiff && trackedDiff.trim()) ? trackedDiff : '';
+      if (untrackedPaths.length === 0) {
+        return callback(mergedFiles, diffResult);
+      }
+
+      let pendingCount = untrackedPaths.length;
+      const untrackedDiffs = [];
+      const finalize = () => {
+        if (untrackedDiffs.length > 0) {
+          diffResult = (diffResult ? diffResult + '\n\n' : '') + untrackedDiffs.join('\n\n');
+        }
+        callback(mergedFiles, diffResult);
+      };
+
+      untrackedPaths.forEach(filePath => {
+        if (!filePath) {
+          pendingCount--;
+          if (pendingCount === 0) finalize();
+          return;
+        }
+        execFile('git', ['-C', projPath, '--no-pager', 'diff', '--no-index', '/dev/null', filePath], {
+          env: customEnv, timeout: 5000, maxBuffer: 10 * 1024 * 1024
+        }, (err, stdout) => {
+          if (stdout && stdout.trim() && (!err || err.code === 1 || err.code === 128)) {
+            untrackedDiffs.push(stdout);
+          }
+          pendingCount--;
+          if (pendingCount === 0) finalize();
+        });
+      });
+    };
+
+    if (!trackedRef) {
+      return collectUntrackedAndFinish([], '');
+    }
+
+    // 單一 ref 的 git diff <ref> 同時涵蓋該 ref 之後已提交與尚未提交的追蹤檔差異
+    let trackedFiles = [];
+    try {
+      const filesRaw = execFileSync('git', ['-C', projPath, 'diff', '--name-only', trackedRef], {
         env: customEnv, encoding: 'utf8', timeout: 10000
       }).trim();
-      if (!filesRaw) return callback([], '');
-      const files = filesRaw.split('\n').map(s => s.trim()).filter(Boolean);
-      const diffText = execFileSync('git', ['-C', projPath, 'diff', `${baseRef}..HEAD`], {
-        env: customEnv, encoding: 'utf8', timeout: 15000, maxBuffer: 20 * 1024 * 1024
-      });
-      return callback(files, diffText || '');
-    } catch (e) {
-      return callback([], '');
-    }
-  };
-
-  const statusCmd = 'git -C "' + projPath + '" status --porcelain -uall';
-  exec(statusCmd, { env: customEnv, timeout: 10000, maxBuffer: 20 * 1024 * 1024 }, (statusErr, statusStdout) => {
-    if (statusErr || !statusStdout || !statusStdout.trim()) {
-      return collectCommittedRangeDiff();
-    }
-
-    const lines = statusStdout.split('\n').filter(l => l.trim().length > 0);
-    const parseStatusPath = (l) => l.replace(/^[ A-Z?!]{1,2}\s+/, '').trim();
-    const modifiedList = lines.map(parseStatusPath).filter(Boolean);
-    const untrackedLines = lines.filter(l => l.trim().startsWith('??'));
-
-    // 收集已追蹤檔案的 diff (git diff HEAD)
-    exec('git -C "' + projPath + '" diff HEAD', { env: customEnv, timeout: 15000, maxBuffer: 20 * 1024 * 1024 }, (diffErr, diffContent) => {
-      let diffResult = (!diffErr && diffContent && diffContent.trim()) ? diffContent : '';
-
-      // 收集未追蹤檔案的內容 (git diff --no-index /dev/null <file>)
-      if (untrackedLines.length > 0 && !diffErr) {
-        let pendingCount = untrackedLines.length;
-        const untrackedDiffs = [];
-
-        untrackedLines.forEach(line => {
-          const filePath = parseStatusPath(line);
-          if (!filePath) {
-            pendingCount--;
-            if (pendingCount === 0) finalize();
-            return;
-          }
-
-          exec('git -C "' + projPath + '" --no-pager diff --no-index /dev/null "' + filePath + '"', { env: customEnv, timeout: 5000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout) => {
-            if (!err && stdout && stdout.trim()) {
-              untrackedDiffs.push(stdout);
-            } else if (err && (err.code === 1 || err.code === 128) && stdout && stdout.trim()) {
-              untrackedDiffs.push(stdout);
-            }
-            pendingCount--;
-            if (pendingCount === 0) finalize();
-          });
-        });
-
-        function finalize() {
-          if (untrackedDiffs.length > 0) {
-            diffResult += '\n\n' + untrackedDiffs.join('\n\n');
-          }
-          callback(modifiedList, diffResult);
-        }
-      } else {
-        callback(modifiedList, diffResult);
+      if (filesRaw) {
+        trackedFiles = filesRaw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
       }
+    } catch (e) {}
+
+    execFile('git', ['-C', projPath, 'diff', trackedRef], {
+      env: customEnv, timeout: 15000, maxBuffer: 20 * 1024 * 1024
+    }, (diffErr, diffContent) => {
+      collectUntrackedAndFinish(trackedFiles, (!diffErr && diffContent) ? diffContent : '');
     });
   });
 }

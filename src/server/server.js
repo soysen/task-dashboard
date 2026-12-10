@@ -290,16 +290,24 @@ const {
 } = require('./services/taskStorage');
 
 function resolveTaskGitWorkDir(task, projPath, options = {}) {
-  if (task && task.worktreePath && fs.existsSync(task.worktreePath)) {
+  const cleanProj = projPath ? String(projPath).replace(/\/+$/, '') : '';
+  let effectiveWorktreePath = (task && task.worktreePath) ? String(task.worktreePath).trim() : '';
+  if ((!effectiveWorktreePath || !fs.existsSync(effectiveWorktreePath)) && task && task.id && cleanProj) {
+    const conventionPath = `${cleanProj}.worktrees/${task.id}`;
+    if (fs.existsSync(conventionPath) && (task.workspaceMode === 'worktree' || fs.existsSync(path.join(conventionPath, '.git')))) {
+      effectiveWorktreePath = conventionPath;
+    }
+  }
+  if (effectiveWorktreePath && fs.existsSync(effectiveWorktreePath)) {
     if (
       options &&
       options.preferMainIfWorktreeUntouched === true &&
-      isWorktreeUntouched(projPath, task.worktreePath, task) &&
+      isWorktreeUntouched(projPath, effectiveWorktreePath, task) &&
       getRealDirtyFiles(projPath).length > 0
     ) {
       return projPath;
     }
-    return task.worktreePath;
+    return effectiveWorktreePath;
   }
   return projPath;
 }
@@ -721,7 +729,8 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
   // ----------------------------------------------------
   if (mode === 'commit') {
     const customEnv = buildCustomEnv();
-    collectGitDiff(projPath, customEnv, (modifiedFiles, diffContent) => {
+    const gitTargetDir = resolveTaskGitWorkDir(task, projPath, { preferMainIfWorktreeUntouched: true });
+    collectGitDiff(gitTargetDir, customEnv, (modifiedFiles, diffContent) => {
       const mergedModified = (modifiedFiles && modifiedFiles.length > 0) ? modifiedFiles : (task.modifiedFiles || []);
       const commitSkill = findProjectCommitSkill(projPath);
       const fallbackResult = formatCommitMessageFromSkill(projPath, task, diffContent, mergedModified);
@@ -801,7 +810,7 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
 
       try {
         const cliChild = spawn(bin, args, {
-          cwd: projPath,
+          cwd: gitTargetDir,
           env: customEnv,
           stdio: ['ignore', 'pipe', 'pipe'],
           detached: process.platform !== 'win32'
@@ -832,7 +841,7 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
       } catch (e) {
         finishCommit(fallbackResult);
       }
-    });
+    }, { baseCommit: task.baseCommit, baseBranch: task.baseBranch });
     return;
   }
 
@@ -968,13 +977,27 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
   const gitnexusLine = formatGitNexusGuidance(effectiveCliDir, { fallbackRepoPath: projPath });
   const gitnexusGuidance = gitnexusLine ? gitnexusLine + '\n' : '';
 
-  const isPendingPlanCreation = Boolean(task.requiresConfirmation && (!task.executionPlan || !task.executionPlan.trim()));
-  const confirmationGuidance = isPendingPlanCreation
-    ? '• 【需確認後執行門禁 (Confirmation Gate)】: 本任務勾選「需確認後再執行」（requiresConfirmation: true），目前處於待擬定計劃階段！首要任務僅為需求分析與擬定具體完整的 executionPlan 回寫至 tasks.json（維持 status: in_progress），嚴禁未獲使用者授權前直接進行代碼實作或推進 review！請於回覆中提示使用者於儀表板審閱並點選「確認並執行」。\n'
+  const isRequiresConfirmation = Boolean(task.requiresConfirmation);
+  const hasGrillMe = Boolean(
+    (Array.isArray(task.tags) && task.tags.some(t => /grill-me/i.test(String(t)))) ||
+    (githubInfo.skills || []).some(s => /grill-me/i.test(s.id || s.label || '')) ||
+    /grill-me/i.test(task.description || '')
+  );
+  const confirmationGuidance = isRequiresConfirmation
+    ? '• 【需確認後執行門禁 (Confirmation Gate — 嚴禁修改檔案與推進 Review)】: 本任務勾選「需確認後再執行 (requiresConfirmation: true)」' +
+      (hasGrillMe ? '並啟用 grill-me 澄清訪談' : '') +
+      '，在使用者於儀表板點選「確認並執行」前，嚴禁修改任何程式碼檔案、嚴禁執行 git commit、嚴禁將 status 推進至 review！請於回覆中提示使用者於儀表板審閱並點選「確認並執行」。\n'
     : '';
   const styleGuidance = settings.plainLanguageWithTerms !== false
     ? '• 【說明輸出風格】：所有說明（執行計劃、交付報告、回覆）皆以白話解釋搭配專有名詞進行。\n'
     : '';
+
+  const phaseInstructions = isRequiresConfirmation
+    ? '1. Pre-Flight (只讀分析): 優先滿足 Feedback，檢閱規範與目標程式碼；面對 > 500 行大檔嚴禁整檔閱讀，必須以 grep-n 先定位後切片 30-50 行，檢索上限 2 次避免 Loop；嚴禁修改任何專案檔案。\n' +
+      '2. Clarification & Plan (待確認階段): ' + (hasGrillMe ? '依 grill-me 原則先盤點未決邊界；' : '') + '若遇規格模糊或需拍板事項，請呼叫 PUT http://localhost:3030/api/tasks/' + task.id + ' 寫入 pendingQuestions（含題目、選項與 recommended 推薦項，維持 status: "in_progress"）；若規格明確則產出完整執行計劃並回寫 executionPlan（維持 status: "in_progress"、requiresConfirmation: true），嚴禁實作或推進至 review。\n'
+    : '1. Pre-Flight: 優先滿足 Feedback，檢閱規範並執行前置驗證（' + harnessCmd + '）；若需求包含【最新需求覆蓋】，其內容具備最高優先權，衝突處一律覆蓋舊有描述；面對 > 500 行大檔嚴禁整檔閱讀，必須以 grep-n 先定位後切片 30-50 行，檢索上限 2 次避免 Loop。\n' +
+      '2. Implementation & Self-Audit: 遵循專案架構最小範圍實作並補齊測試，嚴禁跨專案副作用或跨分支搬運 .github/ 湊門禁；完成修改後必須實際執行專案驗證（' + harnessCmd + ' / 單元測試）並依 code-review-and-quality 五維框架（正確性、可讀性、架構、安全性、效能/大檔防過載）完成自我審查；遇原生編譯或未啟動服務等環境阻塞試 1 次即停損列 unverified；若遇業務規格模糊或需拍板事項，請呼叫 PUT http://localhost:3030/api/tasks/' + task.id + ' 寫入 pendingQuestions（維持 in_progress），等待使用者確認後接續（工具差異一律原地直行，嚴禁停等或要求改派）。\n' +
+      '3. Review Promotion: 必須先確認測試與 Pre-Commit 預檢（' + (hasPreCommitHook(promptRoot) ? '專案具備 pre-commit hook，必須先執行通過' : '若專案具備 pre-commit hook 必須先執行通過') + '）皆取得 Exit Code 0，再收集全量 diff、產出 commitMessage ({ subject, body }) 並顯性揭露 assumptions/deviations/unverified，方可推進至 review 並清空 feedback。\n';
 
   const promptText = '【任務開工】[' + task.id + '] ' + task.title + '\n' +
     '• 專案: ' + task.project + ' (' + projPath + ')' + (promptRoot !== projPath ? ' | Worktree 工作目錄: ' + promptRoot : '') + ' | 驗證: ' + harnessCmd + '\n' +
@@ -988,9 +1011,7 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
     subagentGuidance +
     confirmationGuidance +
     styleGuidance +
-    '1. Pre-Flight: 優先滿足 Feedback，檢閱規範並執行前置驗證（' + harnessCmd + '）；若任務勾選需確認後再執行且未具備執行計劃，必須先產出完整執行計劃回寫 executionPlan 供確認；若需求包含【最新需求覆蓋】，其內容具備最高優先權，衝突處一律覆蓋舊有描述；面對 > 500 行大檔嚴禁整檔閱讀，必須以 grep-n 先定位後切片 30-50 行，檢索上限 2 次避免 Loop。\n' +
-    '2. Implementation: 遵循專案架構最小範圍實作並補齊測試，嚴禁跨專案副作用或跨分支搬運 .github/ 湊門禁；遇原生編譯或未啟動服務等環境阻塞試 1 次即停損列 unverified 推 review；若執行中途遇到業務規格模糊或需拍板事項，嚴禁僅在對話框乾等，請呼叫 PUT http://localhost:3030/api/tasks/' + task.id + ' 寫入 pendingQuestions（含題目、選項與 recommended 推薦項，維持 in_progress），等待使用者於儀表板點選確認後接續（工具差異一律原地直行，嚴禁停等或要求改派）。\n' +
-    '3. Review Promotion: 驗證通過且完成 Pre-Commit 預檢（' + (hasPreCommitHook(promptRoot) ? '專案具備 pre-commit hook，必須先執行通過' : '若專案具備 pre-commit hook 必須先執行通過') + '），收集全量 diff，依核心主軸產出 commitMessage ({ subject, body })，推進至 review 並清空 feedback。\n' +
+    phaseInstructions +
     '【執行紀錄證據】：executionLog 必須逐步記錄實際檢閱檔案、診斷結果、修改檔案與原因，以及每項驗證的命令、工作目錄、退出碼與實際 stdout/stderr。區分工作摘要與原始執行細節，不得僅寫「測試通過／工作完成」，不得宣稱未執行的檢查已通過；保留可用輸出且不得截斷，敏感憑證不得寫入日誌。';
 
   const customEnv = buildCustomEnv(effectiveCliDir);
@@ -1154,19 +1175,72 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
           // 注意：若 Exit Code 0 但 liveOutputBuffer 含有 429/API failed 等致命錯誤，不得判定為成功
           const isSuccess = !logError && !isTimedOut && (code === 0) && (hasGitChanges || !hasErrorKeywords) && !hasErrorKeywords;
 
-          if (isSuccess && hasGitChanges) {
-            // 若任務設定為需確認後再執行且尚未經使用者確認點選
-            if (curTask.requiresConfirmation && (!curTask.executionPlan || !curTask.executionPlan.trim())) {
-              const planText = runOutput.trim() || '已擬定執行計劃，請檢視並點選「確認並執行」。';
-              curTask.executionPlan = planText;
-              curTask.status = 'in_progress';
-              const planLog = '\n[' + new Date().toISOString() + '] 📋 [Confirmation Gate] 執行計劃擬定完畢，任務進入「待確認」狀態等待審閱。\n----------------------------------------\n';
-              curTask.executionLog = (curTask.executionLog || '') + planLog;
+          if (isSuccess && curTask.requiresConfirmation) {
+            if (!curTask.executionPlan || !curTask.executionPlan.trim()) {
+              curTask.executionPlan = runOutput.trim() || '已擬定執行計劃，請檢視並點選「確認並執行」。';
+            }
+            curTask.status = 'in_progress';
+            curTask.claimedBy = null;
+            curTask.claimedAt = null;
+            const planLog = '\n[' + new Date().toISOString() + '] 📋 [Confirmation Gate] 執行計劃擬定完畢（尚待使用者確認），任務維持「待確認」狀態等待審閱' +
+              (hasGitChanges ? '（注意：偵測到確認前工作區已有未提交異動，已攔截推進至 review）' : '') +
+              '。\n----------------------------------------\n';
+            curTask.executionLog = (curTask.executionLog || '') + planLog;
+            if (hasGitChanges) {
               curTask.modifiedFiles = modifiedList || [];
               curTask.diff = diffContent || '';
+            }
+            writeTasks(updatedTasks);
+            syncToMarkdown(updatedTasks);
+            broadcastSse('task-update', { taskId, status: 'in_progress' });
+            console.log(' [CLI Agent 引擎] 任務 ' + taskId + ' 處於「待確認」門禁，已攔截直接推進 Review 並維持 in_progress。');
+            return;
+          }
+
+          if (isSuccess && isTaskAwaitingClarification(curTask)) {
+            curTask.status = 'in_progress';
+            curTask.claimedBy = null;
+            curTask.claimedAt = null;
+            if (hasGitChanges) {
+              curTask.modifiedFiles = modifiedList || [];
+              curTask.diff = diffContent || '';
+            }
+            curTask.executionLog = (curTask.executionLog || '') +
+              '\n[' + new Date().toISOString() + '] 💬 [Clarification Gate] 偵測到待確認問答 (pendingQuestions)，任務維持 in_progress 等待回覆。\n----------------------------------------\n';
+            writeTasks(updatedTasks);
+            syncToMarkdown(updatedTasks);
+            broadcastSse('task-update', { taskId, status: 'in_progress' });
+            return;
+          }
+
+          if (isSuccess && hasGitChanges) {
+            const gateCheck = validateExecutionLog(runOutput);
+            const hasTestFailureEvidence = /(?:Exit\s*Code\s*[:：]\s*[1-9]\d*|Tests?\s*:\s*\d+\s*failed|Test\s+Suites:\s*\d+\s*failed|❌\s*(?:Validation|Verification|Review\s+gate)\s+Failed)/i.test(runOutput || '');
+            if (!gateCheck.valid || hasTestFailureEvidence) {
+              const gateReason = hasTestFailureEvidence
+                ? 'CLI 輸出顯示測試或驗證失敗 (非 0 退出碼 / failed)，禁止進入 Review。'
+                : gateCheck.reason;
+              appendTaskEvent({
+                taskId,
+                type: 'review_gate_rejected',
+                shimId: 'GATE-001',
+                reason: gateReason
+              });
+              curTask.status = 'in_progress';
+              curTask.claimedBy = null;
+              curTask.claimedAt = null;
+              curTask.modifiedFiles = modifiedList || [];
+              curTask.diff = diffContent || '';
+              curTask.liveStatus = {
+                text: `⛔ [Review Gate 攔截] ${gateReason}`,
+                resumable: true
+              };
+              curTask.executionLog = (curTask.executionLog || '') +
+                '\n[' + new Date().toISOString() + '] ⛔ [Review Gate 攔截] (GATE-001) ' + gateReason + '\n----------------------------------------\n';
               writeTasks(updatedTasks);
               syncToMarkdown(updatedTasks);
-              console.log(' [CLI Agent 引擎] 任務 ' + taskId + ' 已產出執行計劃，處於「待確認」狀態等待使用者確認。');
+              broadcastSse('task-error', { taskId, error: gateReason });
+              console.warn(`⛔ [CLI Agent 引擎] 任務 ${taskId} 未通過 GATE-001 審核證據檢核 (${gateReason})，已攔截推進 Review。`);
               return;
             }
 
@@ -1195,18 +1269,6 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
             broadcastSse('task-complete', { taskId });
             console.log(' [CLI Agent 引擎] 任務 ' + taskId + ' 驗收通過，已依據 Diff 產出 Commit 訊息並推進至 Review！');
           } else if (isSuccess && !hasGitChanges) {
-            if (curTask.requiresConfirmation && (!curTask.executionPlan || !curTask.executionPlan.trim())) {
-              const planText = runOutput.trim() || '已擬定執行計劃，請檢視並點選「確認並執行」。';
-              curTask.executionPlan = planText;
-              curTask.status = 'in_progress';
-              const planLog = '\n[' + new Date().toISOString() + '] 📋 [Confirmation Gate] 執行計劃擬定完畢，任務進入「待確認」狀態等待審閱。\n----------------------------------------\n';
-              curTask.executionLog = (curTask.executionLog || '') + planLog;
-              writeTasks(updatedTasks);
-              syncToMarkdown(updatedTasks);
-              console.log(' [CLI Agent 引擎] 任務 ' + taskId + ' 已產出執行計劃，處於「待確認」狀態等待使用者確認。');
-              return;
-            }
-
             // 判定成功但無代碼變更 (例如純代碼檢核/分析任務)
             const endLog = '\n[' + new Date().toISOString() + ']  CLI Agent 執行完畢 (Exit code: ' + (code !== null ? code : '0') + ')\n' +
               'Signal: ' + (signal || 'none') + '\n' +
@@ -1320,8 +1382,8 @@ function reconcileTasks() {
         const hasGitChanges = Array.isArray(modifiedList) && modifiedList.length > 0;
         const isDoneLogged = logContent.includes('CLI Agent 執行完畢') || logContent.includes(' CLI Agent 執行完畢');
 
-        // 僅當 CLI Agent 明確標記完工日誌且存在有效代碼產出時，才自動推進至 Review
-        if (isDoneLogged && hasGitChanges) {
+        // 僅當 CLI Agent 明確標記完工日誌、存在有效代碼產出，且非待確認/待答狀態時，才自動推進至 Review
+        if (isDoneLogged && hasGitChanges && !target.requiresConfirmation && !isTaskAwaitingClarification(target)) {
           target.status = 'review';
           consumeTaskFeedback(target);
           target.modifiedFiles = modifiedList || [];
@@ -1342,9 +1404,10 @@ function reconcileTasks() {
           const updatedTime = new Date(target.updatedAt || target.createdAt || 0).getTime();
           const now = Date.now();
           const hasFeedback = Boolean(target.feedback && target.feedback.trim().length > 0);
-          // 若距今超過 60 秒仍處於無行程 in_progress 狀態且沒有待處理的 feedback
+          const isWaitingUserConfirm = Boolean(target.requiresConfirmation && target.executionPlan && target.executionPlan.trim());
+          // 若距今超過 60 秒仍處於無行程 in_progress 狀態且沒有待處理的 feedback，且非待確認/待問答狀態
           // 嚴格準則：工作區殘留 diff 不得作為推進 review 的基準，避免誤抓其他任務之未提交變更
-          if (now - updatedTime > 60000 && !hasFeedback) {
+          if (now - updatedTime > 60000 && !hasFeedback && !isWaitingUserConfirm && !isTaskAwaitingClarification(target)) {
             target.status = 'todo';
             target._retryCount = 0;
             target.updatedAt = new Date().toISOString();
@@ -1355,7 +1418,7 @@ function reconcileTasks() {
             console.log(' [Auto-Reconcile] 孤立 CLI 任務 ' + t.id + ' 行程消失且未完工，安全退回 Todo。');
           }
         }
-      });
+      }, { baseCommit: t.baseCommit, baseBranch: t.baseBranch });
     }
   });
 
@@ -2758,12 +2821,13 @@ function runNativeFolderPicker(promptText, callback) {
     return;
   }
 
-  // 查詢單一任務完整 Diff (支援封存任務已抽離之 diffPath)
+  // 查詢單一任務完整 Diff (支援封存任務已抽離之 diffPath 與 Worktree 即時補抓)
   if (pathname.match(/^\/api\/tasks\/([^/]+)\/diff$/) && req.method === 'GET') {
     const taskId = decodeURIComponent(pathname.split('/')[3] || '').trim();
     const tasks = readTasks();
     const archived = readArchivedTasks();
-    const task = tasks.find(t => t.id === taskId) || archived.find(t => t.id === taskId);
+    const activeIndex = tasks.findIndex(t => t.id === taskId);
+    const task = activeIndex !== -1 ? tasks[activeIndex] : archived.find(t => t.id === taskId);
     if (!task) {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Task not found: ' + taskId }));
@@ -2776,6 +2840,30 @@ function runNativeFolderPicker(promptText, callback) {
         try {
           diffContent = fs.readFileSync(fullDiffFile, 'utf8');
         } catch (e) {}
+      }
+    }
+    const forceRefresh = String(query.refresh || '') === '1';
+    if ((!diffContent || forceRefresh) && activeIndex !== -1 && (task.status === 'in_progress' || task.status === 'review')) {
+      const projects = readProjects();
+      const proj = projects.find(p => p.id === task.project);
+      const projPath = proj ? proj.path : path.join(PROJECTS_ROOT, task.project || '');
+      const gitTargetDir = resolveTaskGitWorkDir(task, projPath, { preferMainIfWorktreeUntouched: true });
+      if (gitTargetDir && fs.existsSync(gitTargetDir)) {
+        collectGitDiff(gitTargetDir, buildCustomEnv(), (modifiedList, liveDiff) => {
+          const finalDiff = liveDiff || diffContent || '';
+          if (liveDiff) {
+            const freshTasks = readTasks();
+            const freshIdx = freshTasks.findIndex(t => t.id === taskId);
+            if (freshIdx !== -1 && (freshTasks[freshIdx].status === 'in_progress' || freshTasks[freshIdx].status === 'review')) {
+              freshTasks[freshIdx].modifiedFiles = modifiedList || [];
+              freshTasks[freshIdx].diff = liveDiff;
+              writeTasks(freshTasks);
+            }
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ id: taskId, diff: finalDiff, diffPath: task.diffPath || '' }));
+        }, { baseCommit: task.baseCommit, baseBranch: task.baseBranch });
+        return;
       }
     }
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -3440,14 +3528,69 @@ function runNativeFolderPicker(promptText, callback) {
           }
         }
 
-        // 若狀態切換為 review 或 done（無論是手動拖曳、驗收結案或 API 呼叫），自動補齊目標專案 (或 Worktree) 的 Git Diff 與 Commit Message
+        const sendPutResponse = () => {
+          const projects = readProjects();
+          const proj = projects.find(p => p.id === tasks[index].project);
+          const projPath = proj ? proj.path : path.join(PROJECTS_ROOT, tasks[index].project || '');
+
+          if (tasks[index].status === 'in_progress') {
+            syncProjectWorklogForActiveTask(projPath, tasks[index]);
+          } else if (tasks[index].status === 'review' && prevStatus !== 'review') {
+            syncProjectWorklogOnReview(projPath, tasks[index]);
+          } else if (tasks[index].status === 'done' && prevStatus !== 'done') {
+            syncProjectWorklogOnDone(projPath, tasks[index]);
+          }
+          const sliceInfo = scanProjectWorklogAndPlan(projPath, taskId);
+
+          let responseTask = {
+            ...tasks[index],
+            projectPath: projPath,
+            sliceInfo: sliceInfo || undefined
+          };
+
+          if (tasks[index].status === 'in_progress') {
+            const proc = activeCliProcesses.get(taskId);
+            if (proc) {
+              const elapsed = Math.round((Date.now() - proc.startTime) / 1000);
+              responseTask.liveStatus = {
+                isRunning: true,
+                elapsedSeconds: elapsed,
+                currentAction: proc.lastLine || (sliceInfo && sliceInfo.currentStep) || (sliceInfo && sliceInfo.currentSliceGoal) || 'CLI Agent 正在執行中...',
+                liveModifiedFiles: (proc.liveModifiedFiles && proc.liveModifiedFiles.length > 0) ? proc.liveModifiedFiles : (sliceInfo && sliceInfo.updatedFiles) || [],
+                recentTail: (proc.recentLines || []).slice(-20).join('\n')
+              };
+            } else if (sliceInfo) {
+              responseTask.liveStatus = {
+                isRunning: true,
+                elapsedSeconds: 0,
+                currentAction: sliceInfo.currentStep || sliceInfo.currentSliceGoal || 'AI Agent 正在執行切片實作...',
+                liveModifiedFiles: sliceInfo.updatedFiles || [],
+                recentTail: sliceInfo.evidence ? `[驗證證據]\n${sliceInfo.evidence}` : ''
+              };
+            }
+          }
+
+          broadcastSse('task-update', { taskId, status: tasks[index].status });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(responseTask));
+        };
+
+        // 若狀態切換為 review 或 done（無論是手動拖曳、驗收結案或 API 呼叫），同步補齊目標專案 (或 Worktree) 的 Git Diff 與 Commit Message 後再回應，消除競態空白
         if ((tasks[index].status === 'review' || tasks[index].status === 'done') && prevStatus !== tasks[index].status) {
           const projects = readProjects();
           const proj = projects.find(p => p.id === tasks[index].project);
           const projPath = proj ? proj.path : path.join(PROJECTS_ROOT, tasks[index].project || '');
           const gitTargetDir = resolveTaskGitWorkDir(tasks[index], projPath, { preferMainIfWorktreeUntouched: true });
           const customEnv = buildCustomEnv();
+          let responded = false;
+          const safetyTimer = setTimeout(() => {
+            if (!responded) {
+              responded = true;
+              sendPutResponse();
+            }
+          }, 8000);
           collectGitDiff(gitTargetDir, customEnv, (modifiedList, diffContent) => {
+            clearTimeout(safetyTimer);
             const freshTasks = readTasks();
             const freshTask = freshTasks.find(t => t.id === taskId);
             if (freshTask) {
@@ -3474,57 +3617,22 @@ function runNativeFolderPicker(promptText, callback) {
                 };
               }
               freshTask.requestCommitGen = false;
+              tasks[index] = freshTask;
               writeTasks(freshTasks);
               syncToMarkdown(freshTasks);
               console.log(' [開工引擎] 任務 ' + taskId + ' 自動收集 Git 變更 (' + modifiedList.length + ' 個檔案) 與 Commit 訊息完畢！');
             }
+            if (!responded) {
+              responded = true;
+              sendPutResponse();
+            } else {
+              broadcastSse('task-update', { taskId, status: tasks[index].status });
+            }
           }, { baseCommit: tasks[index].baseCommit, baseBranch: tasks[index].baseBranch });
+          return;
         }
 
-        const projects = readProjects();
-        const proj = projects.find(p => p.id === tasks[index].project);
-        const projPath = proj ? proj.path : path.join(PROJECTS_ROOT, tasks[index].project || '');
-
-        if (tasks[index].status === 'in_progress') {
-          syncProjectWorklogForActiveTask(projPath, tasks[index]);
-        } else if (tasks[index].status === 'review' && prevStatus !== 'review') {
-          syncProjectWorklogOnReview(projPath, tasks[index]);
-        } else if (tasks[index].status === 'done' && prevStatus !== 'done') {
-          syncProjectWorklogOnDone(projPath, tasks[index]);
-        }
-        const sliceInfo = scanProjectWorklogAndPlan(projPath, taskId);
-
-        let responseTask = {
-          ...tasks[index],
-          projectPath: projPath,
-          sliceInfo: sliceInfo || undefined
-        };
-
-        if (tasks[index].status === 'in_progress') {
-          const proc = activeCliProcesses.get(taskId);
-          if (proc) {
-            const elapsed = Math.round((Date.now() - proc.startTime) / 1000);
-            responseTask.liveStatus = {
-              isRunning: true,
-              elapsedSeconds: elapsed,
-              currentAction: proc.lastLine || (sliceInfo && sliceInfo.currentStep) || (sliceInfo && sliceInfo.currentSliceGoal) || 'CLI Agent 正在執行中...',
-              liveModifiedFiles: (proc.liveModifiedFiles && proc.liveModifiedFiles.length > 0) ? proc.liveModifiedFiles : (sliceInfo && sliceInfo.updatedFiles) || [],
-              recentTail: (proc.recentLines || []).slice(-20).join('\n')
-            };
-          } else if (sliceInfo) {
-            responseTask.liveStatus = {
-              isRunning: true,
-              elapsedSeconds: 0,
-              currentAction: sliceInfo.currentStep || sliceInfo.currentSliceGoal || 'AI Agent 正在執行切片實作...',
-              liveModifiedFiles: sliceInfo.updatedFiles || [],
-              recentTail: sliceInfo.evidence ? `[驗證證據]\n${sliceInfo.evidence}` : ''
-            };
-          }
-        }
-
-        broadcastSse('task-update', { taskId, status: tasks[index].status });
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(responseTask));
+        sendPutResponse();
       } catch (err) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Invalid JSON' }));
@@ -4166,7 +4274,7 @@ function runNativeFolderPicker(promptText, callback) {
             cliCommand
           }));
         }
-      });
+      }, { baseCommit: task.baseCommit, baseBranch: task.baseBranch });
     };
 
     if (req.method === 'POST') {
@@ -4659,17 +4767,42 @@ function runNativeFolderPicker(promptText, callback) {
     let diffStat = '';
     try {
       if (fs.existsSync(gitTargetDir) && (fs.existsSync(path.join(gitTargetDir, '.git')) || task.worktreePath)) {
-        const statusOutput = execSync('git status --porcelain', { cwd: gitTargetDir, encoding: 'utf8', timeout: 3000 }).trim();
+        const statusOutput = execSync('git status --porcelain -uall', { cwd: gitTargetDir, encoding: 'utf8', timeout: 3000 }).trim();
+        const fileSet = new Set();
         if (statusOutput.length > 0) {
-          hasDiff = true;
           summary = statusOutput;
-          files = statusOutput.split('\n').map(l => l.trim()).filter(Boolean).map(l => l.replace(/^[A-Z?]+\s+/, ''));
+          statusOutput.split('\n').map(l => l.trim()).filter(Boolean).forEach(l => {
+            const p = l.replace(/^[A-Z?]+\s+/, '').split(' -> ').pop().trim().replace(/^"|"$/g, '');
+            if (p) fileSet.add(p);
+          });
           try {
             diffStat = execSync('git diff --stat HEAD', { cwd: gitTargetDir, encoding: 'utf8', timeout: 3000 }).trim();
           } catch (e) {
             try { diffStat = execSync('git diff --stat', { cwd: gitTargetDir, encoding: 'utf8', timeout: 3000 }).trim(); } catch (e2) {}
           }
         }
+        const baseRef = String(task.baseCommit || task.baseBranch || '').trim();
+        if (baseRef) {
+          try {
+            const committedNames = execFileSync('git', ['-C', gitTargetDir, 'diff', '--name-only', `${baseRef}..HEAD`], {
+              encoding: 'utf8', timeout: 3000
+            }).trim();
+            if (committedNames) {
+              committedNames.split(/\r?\n/).map(s => s.trim()).filter(Boolean).forEach(f => fileSet.add(f));
+              const committedStat = execFileSync('git', ['-C', gitTargetDir, 'diff', '--stat', `${baseRef}..HEAD`], {
+                encoding: 'utf8', timeout: 3000
+              }).trim();
+              if (committedStat) {
+                diffStat = diffStat ? `${diffStat}\n${committedStat}` : committedStat;
+              }
+              if (!summary) {
+                summary = committedNames.split(/\r?\n/).map(f => `M  ${f}`).join('\n');
+              }
+            }
+          } catch (e) {}
+        }
+        files = Array.from(fileSet);
+        hasDiff = files.length > 0;
       }
     } catch (err) {
       // 容錯
