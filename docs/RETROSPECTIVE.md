@@ -1,6 +1,6 @@
 # 🚀 Task Dashboard 開發歷程與技術回顧 (Retrospective)
 
-> **版本週期**：TASK-001 ~ TASK-138  
+> **版本週期**：TASK-001 ~ TASK-294  
 > **核心主題**：打造以 Ticket-driven 為核心的 AI 代理人自動化開發與審查樞紐  
 > **參與專案**：`task-dashboard`、`fetnet-eservice-f2e`、`tool-static-portal`、`tool-static-web`、`service-mobilecircle-inline-page`、`service-fami-controller`、`plan-to-build`
 
@@ -21,6 +21,7 @@
 12. [🚀 2026-11-06 全面架構減稅、Subagent 零讀碼路由、TD-H1~TD-H5 治理防線與 Confirmation Gate / Harness Log 深度閉環技術覆盤 (TASK-162 ~ TASK-180)](#12-2026-11-06-全面架構減稅subagent-零讀碼路由td-h1td-h5-治理防線與-confirmation-gate--harness-log-深度閉環技術覆盤-task-162--task-180)
 13. [🎯 2026-11-16 跨平台三態開工引擎演進、Orchestrator 0 讀碼秒交棒與 Hydrogen 實作實戰覆盤](#13-2026-11-16-跨平台三態開工引擎演進orchestrator-0-讀碼秒交棒與-hydrogen-實作實戰覆盤)
 14. [🔧 2026-11-16 Phase 1 引擎強化、Phase 2 核心大檔模組拆分、跨檔狀態修復與待命 Prompt 精煉覆盤](#14-2026-11-16-phase-1-引擎強化phase-2-核心大檔模組拆分跨檔狀態修復與待命-prompt-精煉覆盤)
+15. [🧭 2026-11-17 ~ 2026-12-10 全平台協作深化、Worktree/Git 自動化閉環與 Copilot CLI 實戰覆盤](#15-2026-11-17--2026-12-10-全平台協作深化worktreegit-自動化閉環與-copilot-cli-實戰覆盤)
 
 ---
 
@@ -961,6 +962,63 @@ flowchart TD
 
 ---
 *Retrospective Report updated at 2026-11-16.*
+
+---
+
+## 15. 🧭 2026-11-17 ~ 2026-12-10 全平台協作深化、Worktree/Git 自動化閉環與 Copilot CLI 實戰覆盤
+
+### 15.1 週期量化指標總覽 (2026-11-17 ~ 2026-12-10)
+
+自上次復盤（`01f2662`）以來共累計 **36 筆 Commit**（至 `72b9de1`），依 `task-events.jsonl` 與 `shim_report.js` 實測數據統計如下：
+
+| 指標類別 | 統計數值 | 說明與觀察 |
+| :--- | :--- | :--- |
+| **事件總量 (`task-events.jsonl`)** | **543 筆** | 期間涵蓋全自動化派工、Worktree 合併與人機互動事件 |
+| **成功落地 (`task_landed`)** | **60 件** | 多專案與 Worktree 任務完成交付並合併 |
+| **哨兵認領 (`task_claimed_by_sentinel`)** | **137 次** | Desktop AI 0-Token Reactive Wakeup 為主要驅動模式 |
+| **CLI 自動觸發 (`cli_agent_started`)** | **11 次** | 包含 Copilot CLI 串接與工作區上下文自動注入 |
+| **執行中問答 (`clarification_requested` / `answered`)** | **8 次 / 9 次** | 進行中規格問答門禁實戰運作順暢 |
+| **2 輪失敗熔斷 (`fix_round_circuit_break`)** | **9 次** | 涵蓋 `TASK-216`、`TASK-225`、`TASK-239`、`TASK-247`、`TASK-284`、`TASK-287`、`TASK-288`（註：`reason` 欄位皆未記錄為 `undefined`） |
+| **交付門禁攔截 (`GATE-001` / `review_gate_rejected`)** | **1 次** | `TASK-283` 因缺少客觀測試證據遭即時擋下 |
+| **自癒觸發 (`GATE-002` / `healTasksFeedback`)** | **0 次**（近 30 任務） | 連續 30 任務 0 觸發，已符合 `SHIMS.md` 汰除門檻 |
+
+### 15.2 關鍵演進主軸 (Commits: `2cd224f` → `72b9de1`)
+
+1. **Git / PR 與分支多工基礎建設全面打通**：
+   - 新增雙平台（GitHub + Azure DevOps）分支級 Push 與開立 PR（`ad5bc8f`、`281b68a`、`d78dbc4`、`ed6ff1f`、`cba55d0`），並新增 `gitAccountService.js`（600 行）與 `gitRemoteService.js`（1219 行）。
+   - 實作專案級分支樹與綁定（`a953b48`）、`targetBranch` 合併防護（`e1f38fd`）、Worktree 建立時自動安全掛載主倉庫 `node_modules`（`27022d2`）與從 Worktree 載入 Copilot prompt 上下文（`3e04941`）。
+2. **人機協同與跨平台通用性大幅強化**：
+   - 新增進行中任務互動問答機制（`2d55d8c`）、Diff 前後文展開（`992f8e5`）、看板固定滿版雙欄彈窗（`5433e48`）及 3.0 互動導覽（`8848f19`）。
+   - 解除非 Antigravity 環境因 `exit_plan_mode` 停等或要求改派之卡死問題（`22757d1`），並強化 Copilot 顯式子代理委派與動態 `sort -V` Node `PATH` 前綴（`8360564`、`docs/COPILOT_WORKFLOW_EVALUATION.md`）。
+
+### 15.3 深度覆盤：Keep（亮點）與 Problem（痛點與根因）
+
+#### 🌟 Keep（成效良好之優勢）
+1. **Worktree + `node_modules` 自動掛載消滅環境阻塞**：`27022d2` 讓隔離工作區開工免重裝依賴，大幅提升跨分支平行安全性與驗證成功率。
+2. **執行中互動問答門禁 (`Clarification Gate`) 成功落地**：實戰錄得 8 次提問、9 次作答恢復流程，避免 Agent 在需求模糊時盲猜或直接推入 `review`。
+3. **`GATE-001` 與 `GATE-002` 展現門禁收斂成效**：近 30 任務僅 1 次 `GATE-001` 攔截（`TASK-283`），`GATE-002` 更降至 0 次，顯示狀態機清理與結構化交付格式已高度穩定。
+
+#### ⚠️ Problem（痛點與根因）
+1. **巨石檔案反彈膨脹：`server.js`（2961 → 4903 行）與 `modal.js`（2091 → 2663 行）**：
+   - **現象**：11/16 Phase 2 拆分後，短短三週內 `server.js` 淨增 +1942 行（達 4903 行）、`modal.js` 淨增 +572 行（達 2663 行）。
+   - **根因**：新功能（雙平台 PR、互動問答端點、Copilot CLI 整合與彈窗 UI）仍習慣性直接寫入主路由與主彈窗檔案，而非優先抽出獨立 Controller/View 模組。
+2. **Copilot CLI 需確認與稽核門禁一致性落差（`TASK-293`、`cliRunner`）**：
+   - **現象**：`TASK-293` 回報在勾選「需確認後執行」或未通過完整審查機制下，Copilot CLI 一旦偵測工作區檔案異動即可能提前推進待驗證，或忽略規範細節。
+   - **根因**：CLI 執行結束後之自動交付管線對 `requiresConfirmation` 狀態鎖定與審核證據檢核仍過度信任檔案異動存在性，且跨平台工具差異導致不同模型對指令權重的遵循度不一致。
+3. **2 輪熔斷事件缺乏根因欄位 (`reason: undefined`)**：
+   - **現象**：本週期共觸發 9 次 `fix_round_circuit_break`，但 `task-events.jsonl` 中的 `reason` 皆為 `undefined`，無法直接從報表歸因是環境失敗、測試誤報還是規格矛盾。
+
+### 15.4 🎯 下一步行動建議 (Action Items / Try)
+
+1. **Action Item 1：抑制巨石檔案反彈，拆分 `server.js` 與 `modal.js` 至 1500 行以下**
+   - 將 `server.js` 的 Git/PR/Worktree 路由、Copilot/CLI 觸發與 Task CRUD 拆至獨立 `src/server/routes/*.js`，並將 `modal.js` 問答與 PR 控制區塊獨立成子模組。
+2. **Action Item 2：補強 Copilot CLI 需確認鎖與 `fix_round_circuit_break` 根因記錄（對接 `TASK-293`）**
+   - 在自動交付管線明確阻擋「尚待確認（`requiresConfirmation && !confirmed`）」任務推進 `review`，並於觸發 `fix_round_circuit_break` 時強制寫入具體 `reason`（失敗命令與摘要）供下輪復盤定位。
+3. **Action Item 3：評估汰除 `GATE-002` 主動提示稅**
+   - 依 `docs/SHIMS.md` 標準，`GATE-002` 已連續 30 任務 0 觸發，建議將相關說明自開工 Prompt 精簡移除，僅保留後端低成本防禦性清理。
+
+---
+*Retrospective Report updated at 2026-12-10.*
 
 
 

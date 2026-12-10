@@ -11,7 +11,7 @@
 | **`SHIM-001`** | `>500 行大檔禁整檔讀`，必須以 `grep -n` 切片 30~50 行檢索 | Model Shim | TASK-079 防範小模型全檔盲讀致使 Context 爆滿與幻覺 | 質性量測：觀察 Feedback 與執行日誌是否再出現讀取超載 | 連續 30 任務無大檔讀取溢位問題時，評估放寬或淘汰 |
 | **`SHIM-002`** | 同區塊最多檢索 2 次避免迴圈 | Model Shim | TASK-080 防範模型在同一個函數重覆無效 grep | 質性量測：觀察重試次數與日誌迴圈 | 連續 30 任務無搜尋迴圈時，評估淘汰 |
 | **`GATE-001`** | `validateExecutionLog` 阻擋敷衍日誌與非 0 Exit Code | Domain Gate | TASK-113~ 確保交付品質與驗證客觀真實性 | `task-events.jsonl`：`type === "review_gate_rejected"` | **永久保留 (Core Domain Gate)**，不因次數少而淘汰 |
-| **`GATE-002`** | Feedback 自癒清理 `healTasksFeedback` | Model Shim | TASK-068 自動修復歷史 review/done 任務殘留 feedback | `task-events.jsonl`：`type === "shim_triggered", shimId === "GATE-002"` | 最近 30 個任務觸發次數為 0 時，代表狀態機流轉健全，建議淘汰 |
+| **`GATE-002`** | Feedback 自癒清理 `healTasksFeedback` | Model Shim | TASK-068 自動修復歷史 review/done 任務殘留 feedback | `task-events.jsonl`：`type === "shim_triggered", shimId === "GATE-002"` | **已達淘汰標準（2026-12-10 Retro 近 30 任務觸發 0 次）**：建議從開工 Prompt 減稅移除，僅保留被動清理 |
 
 ---
 

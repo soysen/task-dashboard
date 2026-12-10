@@ -10,3 +10,4 @@
 - [2026-11-17] 單卡退回或驗證失敗達 2 輪立即熔斷鎖定 `needs_human`，停止哨兵與 CLI 自動喚醒，改由人類排查根因。
 - [2026-11-25] 若任務於主目錄實作或無實體 worktree 目錄，不可保留無效 `workspaceMode: "worktree"`；`/land` 端點須檢查實體 `worktreePath` 存在性，否則自動回退主目錄提交。
 - [2026-11-30] 跨平台開工通用性：exit_plan_mode 與子代理僅於當前工作階段實際具備該工具時啟用；無該工具（如 Copilot 一般 Agent 模式）須自動原地實作，嚴禁寫入 pendingQuestions 或要求改派。
+- [2026-12-10] 巨石檔案反彈警戒：新增獨立功能路由與彈窗互動（如 Git/PR/Copilot/Q&A）應優先拆出 `routes/` 與子模組，嚴禁持續堆疊回 `server.js`（已達 4903 行）與 `modal.js`（已達 2663 行）。
