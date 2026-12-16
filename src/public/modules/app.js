@@ -53,6 +53,16 @@ import {
   restoreSingleArchivedTask, deleteSingleArchivedTask, promptTaskDeleteOrAbandon,
   closeActionConfirmModal, executeTaskActionConfirmed, deleteCurrentTask, closeModal
 } from "./modal.js";
+import {
+  getEffectiveDispatchMode,
+  getHybridSubTab,
+  switchHybridConfigSubTab,
+  renderLiveWorkersPanel,
+  renderLiveAssigneeSelect,
+  updateAssigneeLiveHint,
+  handleAssigneeChange,
+  refreshLiveAgents
+} from "./dispatchEngine.js";
 
     let notifiedAttentionSignatures = new Set();
     let initializedAttentionBaseline = false;
@@ -395,6 +405,7 @@ import {
         if (autoCommitEl) autoCommitEl.checked = settings.autoCommitGen !== false;
         if (cliCmdEl && !cliCmdEl.value) cliCmdEl.value = settings.cliCommand || 'copilot';
         renderCliAgentBadge();
+        if (typeof renderLiveWorkersPanel === 'function') renderLiveWorkersPanel();
 
         const pathDisplay = document.getElementById('settingConfigPathDisplay');
         if (pathDisplay) {
@@ -463,7 +474,11 @@ import {
     }
 
     function renderCliAgentBadge() {
-      const isCli = !!settings.enableCliAgent;
+      const mode = (settings && (settings.dispatchMode === 'hybrid' || settings.dispatchMode === 'cli' || settings.dispatchMode === 'desktop_ai'))
+        ? settings.dispatchMode
+        : (settings && settings.enableCliAgent ? 'cli' : 'desktop_ai');
+      const isHybrid = mode === 'hybrid';
+      const isCli = mode === 'cli';
       const cmd = settings.cliCommand || 'copilot';
       const isOffline = apiFailStreak >= 2;
       const activeSentinels = Array.isArray(settings.activeSentinels) ? settings.activeSentinels : [];
@@ -473,9 +488,15 @@ import {
       const engineBtn = document.getElementById('headerEngineBtn');
 
       if (modeText) {
-        modeText.innerText = isCli
-          ? 'CLI'
-          : (activeSentinels.length > 0 ? `Desktop AI · ${activeSentinels.length} 哨兵` : 'Desktop AI');
+        if (isHybrid) {
+          modeText.innerText = activeSentinels.length > 0
+            ? `雙軌 · ${activeSentinels.length} 哨兵 + CLI`
+            : '雙軌協同';
+        } else if (isCli) {
+          modeText.innerText = 'CLI';
+        } else {
+          modeText.innerText = activeSentinels.length > 0 ? `Desktop AI · ${activeSentinels.length} 哨兵` : 'Desktop AI';
+        }
       }
       if (offlineBadge) {
         offlineBadge.classList.toggle('hidden', !isOffline);
@@ -485,9 +506,12 @@ import {
         const sentinelDesc = activeSentinels.length > 0
           ? `Desktop AI 哨兵 (${activeSentinels.map(s => `${s.targetAgent || 'all'}:PID ${s.pid}`).join(', ')})`
           : 'Desktop AI 哨兵（目前無活躍哨兵）';
+        const modeDesc = isHybrid
+          ? `雙軌協同 (${sentinelDesc} + CLI · ${cmd})`
+          : (isCli ? `CLI · ${cmd}` : sentinelDesc);
         engineBtn.title = isOffline
           ? '後端服務無回應，請確認伺服器是否運作 · 點擊開啟設定'
-          : `自動化開工引擎設定（目前模式：${isCli ? `CLI · ${cmd}` : sentinelDesc}）`;
+          : `自動化開工引擎設定（目前模式：${modeDesc}）`;
       }
     }
 
@@ -578,24 +602,26 @@ import {
       const tierFlag = currentDesktopTierFilter === 'fast'
         ? ' --tier=micro,standard'
         : (currentDesktopTierFilter === 'heavy' ? ' --tier=heavy' : '');
+      const rawSentinelModel = (document.getElementById('settingSentinelModel')?.value || '').trim().replace(/[^a-zA-Z0-9._:/-]+/g, '');
+      const modelFlag = rawSentinelModel ? ` --model=${rawSentinelModel}` : '';
 
       let promptText = '';
       if (currentDesktopAgentTarget === 'antigravity') {
         promptText = `在背景執行指令啟動哨兵待命 (0 Token，專屬認領 Antigravity 任務)：
-${nodeCmd} "${gateScriptPath}" --agent=antigravity${tierFlag}${sharedInstructions}`;
+${nodeCmd} "${gateScriptPath}" --agent=antigravity${modelFlag}${tierFlag}${sharedInstructions}`;
       } else if (currentDesktopAgentTarget === 'claude') {
         promptText = `使用 bash/execute_command 背景啟動哨兵待命 (0 Token，專屬認領 Claude 任務)：
-${nodeCmd} "${gateScriptPath}" --agent=claude${tierFlag}${sharedInstructions}`;
+${nodeCmd} "${gateScriptPath}" --agent=claude${modelFlag}${tierFlag}${sharedInstructions}`;
       } else if (currentDesktopAgentTarget === 'codex') {
         promptText = `在終端背景執行指令啟動哨兵待命 (0 Token，專屬認領 Codex 任務)：
-${nodeCmd} "${gateScriptPath}" --agent=codex${tierFlag}${sharedInstructions}`;
+${nodeCmd} "${gateScriptPath}" --agent=codex${modelFlag}${tierFlag}${sharedInstructions}`;
       } else if (currentDesktopAgentTarget === 'copilot') {
         promptText = `在終端背景執行指令啟動哨兵待命 (0 Token，專屬認領 Copilot 任務)：
-${nodeCmd} "${gateScriptPath}" --agent=copilot${tierFlag}${sharedInstructions}`;
+${nodeCmd} "${gateScriptPath}" --agent=copilot${modelFlag}${tierFlag}${sharedInstructions}`;
       } else {
         // universal
         promptText = `在終端工具背景執行以下指令啟動哨兵待命 (0 Token，通用認領所有任務)：
-${nodeCmd} "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
+${nodeCmd} "${gateScriptPath}"${modelFlag}${tierFlag}${sharedInstructions}`;
       }
 
       const promptEl = document.getElementById('aiPromptTextDisplay');
@@ -603,6 +629,10 @@ ${nodeCmd} "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
         promptEl.innerText = promptText;
       }
       return promptText;
+    }
+
+    function handleSentinelModelInput() {
+      updateAiPromptDisplay();
     }
 
     function copyAiInspectionPrompt() {
@@ -668,8 +698,10 @@ ${nodeCmd} "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
       });
     }
 
-    async function toggleCliAgent(enabled) {
-      setSettings({ ...settings, enableCliAgent: enabled });
+    async function setAutomationDispatchMode(mode) {
+      const normalized = mode === 'hybrid' ? 'hybrid' : (mode === 'cli' ? 'cli' : 'desktop_ai');
+      const enableCli = normalized !== 'desktop_ai';
+      setSettings({ ...settings, dispatchMode: normalized, enableCliAgent: enableCli });
       const cliCmdEl = document.getElementById('settingCliCommand');
       const cliCmd = (cliCmdEl ? cliCmdEl.value.trim() : '') || settings.cliCommand || 'copilot';
       const autoTriggerEl = document.getElementById('settingAutoTrigger');
@@ -680,7 +712,8 @@ ${nodeCmd} "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            enableCliAgent: enabled,
+            dispatchMode: normalized,
+            enableCliAgent: enableCli,
             cliCommand: cliCmd,
             autoTriggerOnInProgress: autoTrigger,
             dataDirectoryPath: settings.dataDirectoryPath
@@ -688,45 +721,77 @@ ${nodeCmd} "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
         });
         const updated = await res.json();
         setSettings(updated);
-        
-        // 同步 UI 狀態
         renderCliAgentBadge();
-        
-        showToast(enabled ? ` CLI Agent 自動開工已啟用 (${settings.cliCommand || 'copilot'})！` : ' Desktop AI 輪巡模式已啟用');
+        if (typeof renderLiveWorkersPanel === 'function') renderLiveWorkersPanel();
+
+        const toastMsg = normalized === 'hybrid'
+          ? `⚡ 雙軌協同模式已啟用（哨兵與 ${settings.cliCommand || 'copilot'} 依線上狀態活分配）！`
+          : (normalized === 'cli'
+            ? `💻 CLI Agent 自動開工已啟用 (${settings.cliCommand || 'copilot'})！`
+            : '🤖 Desktop AI 哨兵待命模式已啟用');
+        showToast(toastMsg);
       } catch (err) {
         console.error('Failed to update settings:', err);
         showToast(`設定變更失敗: ${err.message}`);
       }
     }
 
+    async function toggleCliAgent(enabled) {
+      return setAutomationDispatchMode(enabled ? 'cli' : 'desktop_ai');
+    }
+
     let currentAutomationMode = 'cli';
 
     function selectAutomationMode(mode, triggerSave = true) {
-      const normalizedMode = (mode === 'antigravity' || mode === 'desktop_ai') ? 'desktop_ai' : 'cli';
+      const normalizedMode = mode === 'hybrid'
+        ? 'hybrid'
+        : ((mode === 'antigravity' || mode === 'desktop_ai') ? 'desktop_ai' : 'cli');
       currentAutomationMode = normalizedMode;
+      const tabHybrid = document.getElementById('tabBtnHybrid');
       const tabCli = document.getElementById('tabBtnCli');
       const tabDesktop = document.getElementById('tabBtnDesktopAi');
+      const hybridSubBar = document.getElementById('hybridSubTabBar');
       const panelCli = document.getElementById('panelCliMode');
       const panelDesktop = document.getElementById('panelDesktopAiMode');
 
       if (!tabCli || !tabDesktop || !panelCli || !panelDesktop) return;
 
-      if (normalizedMode === 'cli') {
-        tabCli.className = 'flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg text-xs font-bold bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-sm border border-slate-200 dark:border-slate-700 transition';
-        tabDesktop.className = 'flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition';
+      const activeTabCls = color => `flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg text-[11px] font-bold bg-white dark:bg-slate-900 ${color} shadow-sm border border-slate-200 dark:border-slate-700 transition`;
+      const inactiveTabCls = 'flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg text-[11px] font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition';
+
+      if (tabHybrid) tabHybrid.className = normalizedMode === 'hybrid' ? activeTabCls('text-emerald-600 dark:text-emerald-400') : inactiveTabCls;
+      tabCli.className = normalizedMode === 'cli' ? activeTabCls('text-indigo-600 dark:text-indigo-400') : inactiveTabCls;
+      tabDesktop.className = normalizedMode === 'desktop_ai' ? activeTabCls('text-purple-600 dark:text-purple-400') : inactiveTabCls;
+
+      if (hybridSubBar) {
+        hybridSubBar.classList.toggle('hidden', normalizedMode !== 'hybrid');
+      }
+
+      const currentSavedMode = typeof getEffectiveDispatchMode === 'function'
+        ? getEffectiveDispatchMode()
+        : (settings && settings.enableCliAgent ? 'cli' : 'desktop_ai');
+
+      if (normalizedMode === 'hybrid') {
+        const subTab = typeof getHybridSubTab === 'function' ? getHybridSubTab() : 'cli';
+        panelCli.classList.toggle('hidden', subTab !== 'cli');
+        panelDesktop.classList.toggle('hidden', subTab !== 'desktop_ai');
+        updateAiPromptDisplay();
+        if (typeof renderLiveWorkersPanel === 'function') renderLiveWorkersPanel();
+        if (triggerSave && currentSavedMode !== 'hybrid') {
+          setAutomationDispatchMode('hybrid');
+        }
+      } else if (normalizedMode === 'cli') {
         panelCli.classList.remove('hidden');
         panelDesktop.classList.add('hidden');
-        if (triggerSave && !settings.enableCliAgent) {
-          toggleCliAgent(true);
+        if (triggerSave && currentSavedMode !== 'cli') {
+          setAutomationDispatchMode('cli');
         }
       } else {
-        tabDesktop.className = 'flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg text-xs font-bold bg-white dark:bg-slate-900 text-purple-600 dark:text-purple-400 shadow-sm border border-slate-200 dark:border-slate-700 transition';
-        tabCli.className = 'flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition';
         panelDesktop.classList.remove('hidden');
         panelCli.classList.add('hidden');
         updateAiPromptDisplay();
-        if (triggerSave && settings.enableCliAgent) {
-          toggleCliAgent(false);
+        if (triggerSave && currentSavedMode !== 'desktop_ai') {
+          setAutomationDispatchMode('desktop_ai');
         }
       }
       if (window.lucide) lucide.createIcons();
@@ -764,7 +829,12 @@ ${nodeCmd} "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
       const autoCommitEl = document.getElementById('settingAutoCommitGen');
       if (autoCommitEl) autoCommitEl.checked = settings.autoCommitGen !== false;
       updateAiPromptDisplay();
-      selectAutomationMode(settings.enableCliAgent ? 'cli' : 'antigravity', false);
+      const effectiveMode = typeof getEffectiveDispatchMode === 'function'
+        ? getEffectiveDispatchMode()
+        : (settings.enableCliAgent ? 'cli' : 'desktop_ai');
+      selectAutomationMode(effectiveMode, false);
+      if (typeof renderLiveWorkersPanel === 'function') renderLiveWorkersPanel();
+      if (typeof refreshLiveAgents === 'function') refreshLiveAgents({ updateAssigneeSelect: false });
       popover.classList.remove('hidden');
       if (window.lucide) lucide.createIcons();
     }
@@ -783,11 +853,14 @@ ${nodeCmd} "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
         const autoTrigger = autoEl ? autoEl.checked : (settings.autoTriggerOnInProgress !== false);
         const autoCommitEl = document.getElementById('settingAutoCommitGen');
         const autoCommitGen = autoCommitEl ? autoCommitEl.checked : true;
+        const currentMode = typeof getEffectiveDispatchMode === 'function' ? getEffectiveDispatchMode() : 'cli';
+        const nextDispatchMode = currentMode === 'hybrid' ? 'hybrid' : 'cli';
         try {
           const res = await fetch('/api/settings', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
+              dispatchMode: nextDispatchMode,
               enableCliAgent: true,
               cliCommand: cliCmd,
               autoTriggerOnInProgress: autoTrigger,
@@ -800,6 +873,7 @@ ${nodeCmd} "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
           const updated = await res.json();
           setSettings(updated);
           renderCliAgentBadge();
+          if (typeof renderLiveWorkersPanel === 'function') renderLiveWorkersPanel();
           showToast('CLI 開工引擎設定已成功儲存！');
         } catch (err) {
           showToast(`儲存失敗: ${err.message}`);
@@ -1124,12 +1198,16 @@ ${nodeCmd} "${gateScriptPath}"${tierFlag}${sharedInstructions}`;
         const plainLangEl = document.getElementById('settingPlainLanguageWithTerms');
         const plainLanguageWithTerms = plainLangEl ? plainLangEl.checked : (!settings || settings.plainLanguageWithTerms !== false);
         const enableAgent = !!settings.enableCliAgent;
+        const currentMode = (typeof getEffectiveDispatchMode === 'function')
+          ? getEffectiveDispatchMode()
+          : ((settings && settings.dispatchMode) || (enableAgent ? 'cli' : 'desktop_ai'));
         
         try {
           const res = await fetch('/api/settings', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
+              dispatchMode: currentMode,
               enableCliAgent: enableAgent,
               cliCommand: cliCmd,
               autoTriggerOnInProgress: autoTrigger,
@@ -2094,11 +2172,18 @@ export {
   selectDesktopAgentTarget,
   selectDesktopTierFilter,
   updateAiPromptDisplay,
+  handleSentinelModelInput,
   copyAiInspectionPrompt,
   chooseFolderNative,
   chooseConfigDirNative,
+  setAutomationDispatchMode,
   toggleCliAgent,
   selectAutomationMode,
+  switchHybridConfigSubTab,
+  handleAssigneeChange,
+  refreshLiveAgents,
+  renderLiveAssigneeSelect,
+  renderLiveWorkersPanel,
   toggleEnginePopover,
   openEnginePopover,
   closeEnginePopover,
@@ -2185,11 +2270,19 @@ if (typeof window !== "undefined") {
   window.selectDesktopAgentTarget = selectDesktopAgentTarget;
   window.selectDesktopTierFilter = selectDesktopTierFilter;
   window.updateAiPromptDisplay = updateAiPromptDisplay;
+  window.handleSentinelModelInput = handleSentinelModelInput;
   window.copyAiInspectionPrompt = copyAiInspectionPrompt;
   window.chooseFolderNative = chooseFolderNative;
   window.chooseConfigDirNative = chooseConfigDirNative;
+  window.setAutomationDispatchMode = setAutomationDispatchMode;
   window.toggleCliAgent = toggleCliAgent;
   window.selectAutomationMode = selectAutomationMode;
+  window.switchHybridConfigSubTab = switchHybridConfigSubTab;
+  window.handleAssigneeChange = handleAssigneeChange;
+  window.refreshLiveAgents = refreshLiveAgents;
+  window.renderLiveAssigneeSelect = renderLiveAssigneeSelect;
+  window.renderLiveWorkersPanel = renderLiveWorkersPanel;
+  window.updateAssigneeLiveHint = updateAssigneeLiveHint;
   window.toggleEnginePopover = toggleEnginePopover;
   window.openEnginePopover = openEnginePopover;
   window.closeEnginePopover = closeEnginePopover;

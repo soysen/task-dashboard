@@ -8,6 +8,7 @@ import { setIsCurrentModalReadOnly, setFormProject, updateConfirmationGateForPro
 import { renderContextualHeaderActions } from "./branchNavigator.js";
 import { selectedArchiveTaskIds, loadArchivedTasks, openArchiveModal, closeArchiveModal, renderArchiveTasksList, toggleArchiveTaskSelect, toggleArchiveSelectAll, batchDeleteSelectedArchived, deleteAllArchivedTasks, batchRestoreSelectedArchived, restoreSingleArchivedTask, deleteSingleArchivedTask } from "./modalArchive.js";
 import { initReviewLandPanel } from "./reviewLandStudio.js";
+import { getEffectiveDispatchMode, renderLiveAssigneeSelect, refreshLiveAgents } from "./dispatchEngine.js";
 
     function isDiffVisibleStatus(status) {
       return ['review', 'pending_review', 'done', 'archived'].includes(status);
@@ -222,11 +223,20 @@ import { initReviewLandPanel } from "./reviewLandStudio.js";
       const activeBranch = (typeof currentBranch !== 'undefined') ? currentBranch : 'ALL';
       const defaultBranch = initialData.targetBranch !== undefined ? initialData.targetBranch : (activeBranch !== 'ALL' ? activeBranch : undefined);
       setFormProject(defaultProj, { targetBranch: defaultBranch });
-      const defaultWorkspaceMode = initialData.workspaceMode || (settings.enableCliAgent ? 'worktree' : 'in_place');
+      const effectiveMode = typeof getEffectiveDispatchMode === 'function' ? getEffectiveDispatchMode() : (settings.enableCliAgent ? 'cli' : 'desktop_ai');
+      const defaultWorkspaceMode = initialData.workspaceMode || (effectiveMode !== 'desktop_ai' ? 'worktree' : 'in_place');
       if (typeof selectWorkspaceMode === 'function') selectWorkspaceMode(defaultWorkspaceMode);
       if (typeof toggleQuickBranchBox === 'function') toggleQuickBranchBox(false);
 
-      document.getElementById('formAssignee').value = initialData.assignee || (settings.enableCliAgent ? 'CLI' : 'Antigravity');
+      const defaultAssignee = initialData.assignee || (effectiveMode === 'hybrid' ? 'Auto' : (settings.enableCliAgent ? 'CLI' : 'Antigravity'));
+      if (typeof renderLiveAssigneeSelect === 'function') {
+        renderLiveAssigneeSelect(defaultAssignee);
+      } else {
+        document.getElementById('formAssignee').value = defaultAssignee;
+      }
+      if (typeof refreshLiveAgents === 'function') {
+        refreshLiveAgents({ preferredAssignee: defaultAssignee });
+      }
 
       updateDependencyOptions('');
       setSelect2Tags([]);
@@ -818,7 +828,15 @@ import { initReviewLandPanel } from "./reviewLandStudio.js";
       if (typeof toggleQuickBranchBox === 'function') toggleQuickBranchBox(false);
       document.getElementById('formPriority').value = task.priority || 'P1';
       document.getElementById('formStatus').value = task.status || 'todo';
-      document.getElementById('formAssignee').value = task.assignee || (settings.enableCliAgent ? 'CLI' : 'Antigravity');
+      const editAssignee = (task.assignee === 'CLI' && task.assignedAgent ? task.assignedAgent : (task.assignedAgent || task.assignee)) || (settings.enableCliAgent ? 'CLI' : 'Antigravity');
+      if (typeof renderLiveAssigneeSelect === 'function') {
+        renderLiveAssigneeSelect(editAssignee);
+      } else {
+        document.getElementById('formAssignee').value = editAssignee;
+      }
+      if (typeof refreshLiveAgents === 'function') {
+        refreshLiveAgents({ preferredAssignee: editAssignee });
+      }
       document.getElementById('formDescription').value = task.description || '';
       const normalizedFeedback = normalizeLogText(task.feedback);
       if (task.status === 'review' || task.status === 'done' || task.status === 'archived') {

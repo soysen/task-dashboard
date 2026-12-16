@@ -330,6 +330,9 @@ module.exports = {
   PROVIDER_MATRIX,
   resolveProviderByKey,
   resolveProvider,
+  inferModelFamily,
+  inferModelEffort,
+  inferModelTier,
   selectModelFromCatalog,
   formatSwarmGuidance,
   formatTierStrategy

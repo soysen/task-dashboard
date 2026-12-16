@@ -264,6 +264,17 @@ const {
   buildCliCommand
 } = require('./services/cliRunner');
 const {
+  resolveEffectiveDispatchMode,
+  isTaskClaimAlive,
+  normalizeProviderFamily,
+  invalidateCliProbeCache,
+  discoverLiveWorkers,
+  decideTaskDispatch,
+  scheduleSentinelFailover,
+  cancelTaskFailover,
+  clearAllFailoverTimers
+} = require('./services/dispatchRouter');
+const {
   scanProjectGithubInfo,
   initProjectHarness,
   scanLocalProjects
@@ -739,8 +750,8 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
       const rawCliCmd = (settings.cliCommand || DEFAULT_CLI_COMMAND).trim();
       const cliCommand = `${rawCliCmd} "${fallbackResult.message}"`;
 
-      // 若使用者未啟用 CLI Agent 或執行指令不可用，直接使用強化版 Diff 推導回傳
-      if (!settings.enableCliAgent) {
+      // 若使用者僅啟用純 Desktop AI 哨兵或執行指令不可用，直接使用強化版 Diff 推導回傳
+      if (resolveEffectiveDispatchMode(settings) === 'desktop_ai') {
         const commitData = {
           success: true,
           taskId: task.id,
@@ -848,7 +859,7 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
   // ----------------------------------------------------
   // 模式 A: 任務代碼實作執行模式
   // ----------------------------------------------------
-  if (!settings.enableCliAgent) {
+  if (!options.allowCliDispatch && resolveEffectiveDispatchMode(settings) === 'desktop_ai') {
     console.log('[CLI Agent] 模式未啟用，略過自動執行 (Task: ' + taskId + ')');
     return;
   }
@@ -894,13 +905,32 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
     return;
   }
   recordCliRun();
+  const rawCliCmd = String(options.cliCommandOverride || settings.cliCommand || DEFAULT_CLI_COMMAND).trim();
+  const cliProviderHintMatch = rawCliCmd.match(/\b(copilot|claude|codex|antigravity|agy|hermes)\b/i);
+  const cliProviderHint = cliProviderHintMatch ? cliProviderHintMatch[1].toLowerCase() : null;
+  const rawProviderName = cliProviderHint ? (normalizeProviderFamily(cliProviderHint) || cliProviderHint) : 'custom';
+  const cliProviderName = String(rawProviderName).replace(/[^a-z0-9_-]/gi, '') || 'cli';
+  const preClaimAt = new Date().toISOString();
+  task.claimedBy = `cli:${cliProviderName === 'all' ? 'cli' : cliProviderName}-${process.pid}`;
+  task.claimedAt = preClaimAt;
+  task.dispatchRoute = {
+    channel: 'cli',
+    workerId: (options.dispatchWorker && options.dispatchWorker.id) || 'cli:default',
+    label: (options.dispatchWorker && options.dispatchWorker.label) || `CLI · ${rawCliCmd}`,
+    command: rawCliCmd,
+    model: (options.dispatchWorker && options.dispatchWorker.model) || '',
+    routedAt: preClaimAt,
+    fallbackFromOfflineTarget: options.fallbackFromOfflineTarget || null
+  };
+
   appendTaskEvent({
     taskId,
     type: 'cli_agent_started',
-    dailyRunCount: getCliRunsToday()
+    dailyRunCount: getCliRunsToday(),
+    cliCommand: rawCliCmd
   });
 
-  console.log(' [CLI Agent 引擎] 啟動執行任務: ' + task.id + ' - ' + task.title + ' (目錄: ' + projPath + ')');
+  console.log(' [CLI Agent 引擎] 啟動執行任務: ' + task.id + ' - ' + task.title + ' (目錄: ' + projPath + ', 指令: ' + rawCliCmd + ')');
 
   // Worktree 必須先於 Prompt 組裝建立，Prompt 才能讀取隔離工作區內容
   let execPath = projPath;
@@ -908,6 +938,8 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
   // 檢查隔離工作區與排隊狀態（若已有有效 worktreePath 直接沿用不重複建立）
   const workspacePrep = prepareTaskWorkspaceOnStart(projPath, task, tasks);
   if (workspacePrep.queued) {
+    task.claimedBy = null;
+    task.claimedAt = null;
     writeTasks(tasks);
     console.log(`⏳ [CLI Agent Queue] 任務 ${taskId} 等待 ${workspacePrep.blockedByTaskId} 完成中，暫緩啟動 CLI`);
     if (callback) callback(new Error(`任務排隊等待 ${workspacePrep.blockedByTaskId} 完成中`));
@@ -967,10 +999,6 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
   const nodeEnv = effectiveCliDir ? detectProjectNodeEnv(effectiveCliDir, { fallbackProjPath: projPath }) : null;
   const nodeEnvGuidance = (nodeEnv && nodeEnv.hint) ? `• 【${nodeEnv.hint}】\n` : '';
 
-  const rawCliCmd = (settings.cliCommand || DEFAULT_CLI_COMMAND).trim();
-  const cliProviderMatch = rawCliCmd.match(/\b(copilot|claude|codex|antigravity|agy)\b/i);
-  const cliProviderHint = cliProviderMatch ? cliProviderMatch[1].toLowerCase() : null;
-
   const feedbackSection = task.feedback ? '\n• 【最高優先 Feedback】: ' + task.feedback : '';
   const tier = determineTaskTier(task);
   const subagentGuidance = formatTierStrategy(tier, resolveProvider(task, cliProviderHint)) + '\n';
@@ -1017,15 +1045,19 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
   const customEnv = buildCustomEnv(effectiveCliDir);
 
   // 解析 CLI 指令與參數 (統一透過 resolveCliInvocation 支援 copilot / hermes / claude / agy / 自訂)
-  const { bin, args } = resolveCliInvocation(rawCliCmd, promptText, {
+  const { bin, args, provider: resolvedCliProvider } = resolveCliInvocation(rawCliCmd, promptText, {
     mode: 'task',
     taskId: task.id,
     taskTitle: task.title,
     resumeSessionId: (settings.enableCliResume && task.conversationId) ? task.conversationId : ''
   });
 
-  // 設定負責人為 CLI
+  // 保留使用者指定之 assignedAgent（支援後續覆盤/統計），同步記錄實際執行通道
+  if (!task.assignedAgent) {
+    task.assignedAgent = task.assignee || 'Auto';
+  }
   task.assignee = 'CLI';
+  task.executedBy = (options.dispatchWorker && options.dispatchWorker.label) || `CLI · ${rawCliCmd}`;
 
   // 建立實體日誌檔案
   const logFile = path.join(getLogsDir(), `${taskId}.log`);
@@ -1038,7 +1070,11 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
   });
 
   // 記錄開始日誌
+  const fallbackNotice = options.fallbackFromOfflineTarget
+    ? `⚡ [活分配補位] 目標「${options.fallbackFromOfflineTarget}」離線或忙碌，自動改派 CLI (${rawCliCmd})\n`
+    : '';
   const startLog = '[' + new Date().toISOString() + ']  CLI Agent 自動觸發 (' + rawCliCmd + ')\n' +
+    fallbackNotice +
     '目標專案: ' + projPath + (worktreeCreated ? ' [Worktree 隔離: ' + execPath + ']\n' : '\n') +
     '任務: ' + task.title + '\n' +
     '日誌檔案: ' + logFile + '\n' +
@@ -1055,12 +1091,26 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
       detached: process.platform !== 'win32'
     });
 
+    if (child && child.pid) {
+      const latestTasksAfterSpawn = readTasks();
+      const tAfterSpawn = latestTasksAfterSpawn.find(t => t && t.id === taskId);
+      if (tAfterSpawn && tAfterSpawn.status === 'in_progress') {
+        const providerTag = (resolvedCliProvider && resolvedCliProvider !== 'custom')
+          ? resolvedCliProvider
+          : (cliProviderName === 'all' ? 'cli' : cliProviderName);
+        tAfterSpawn.claimedBy = `cli:${providerTag}-${child.pid}`;
+        writeTasks(latestTasksAfterSpawn);
+      }
+    }
+
     const procStartTime = Date.now();
     activeCliProcesses.set(taskId, {
       child,
       startTime: procStartTime,
       logFile,
       projPath,
+      cliCommand: rawCliCmd,
+      provider: (resolvedCliProvider && resolvedCliProvider !== 'custom') ? resolvedCliProvider : cliProviderName,
       recentLines: ['[System] CLI Agent 行程已啟動...'],
       lastLine: 'CLI Agent 行程已啟動，開始分析任務...',
       liveModifiedFiles: []
@@ -1294,10 +1344,12 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
                 '----------------------------------------\n';
               curTask.executionLog = (curTask.executionLog || '') + retryLog;
               curTask._retryCount = retryCount + 1;
+              curTask.claimedBy = null;
+              curTask.claimedAt = null;
               writeTasks(updatedTasks);
               syncToMarkdown(updatedTasks);
               broadcastSse('task-error', { taskId, error: reasonMsg });
-              setTimeout(() => executeTaskWithCliAgent(taskId), 5000);
+              setTimeout(() => executeTaskWithCliAgent(taskId, { allowCliDispatch: true, cliCommandOverride: rawCliCmd, dispatchWorker: options.dispatchWorker }), 5000);
             } else {
               const nextFixRound = Number(curTask.fixRoundCount || 0) + 1;
               curTask.fixRoundCount = nextFixRound;
@@ -1347,9 +1399,113 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
 
   } catch (spawnErr) {
     activeCliProcesses.delete(taskId);
+    try {
+      const errTasks = readTasks();
+      const errTask = errTasks.find(t => t && t.id === taskId);
+      if (errTask && String(errTask.claimedBy || '').startsWith('cli:')) {
+        errTask.claimedBy = null;
+        errTask.claimedAt = null;
+        writeTasks(errTasks);
+      }
+    } catch (_) {}
     logStream.end();
     console.error(' [CLI Agent 引擎] Spawn 異常 (Task: ' + taskId + '):', spawnErr);
   }
+}
+
+/**
+ * 統一開工派工路由器：依模式 (hybrid / cli / desktop_ai) 與即時線上模型狀態活分配執行通道
+ */
+function dispatchTaskOnInProgress(taskId, options = {}) {
+  cancelTaskFailover(taskId);
+  const settings = readSettings();
+  const tasks = readTasks();
+  const task = tasks.find(t => t && t.id === taskId);
+  if (!task || task.status !== 'in_progress') {
+    return { action: 'none', reason: 'not_found_or_not_in_progress' };
+  }
+
+  const customEnv = buildCustomEnv();
+  const liveRegistry = discoverLiveWorkers({
+    dataDir: resolveDataDir(),
+    settings,
+    tasks,
+    activeCliProcesses,
+    customEnv
+  });
+  const decision = decideTaskDispatch(task, {
+    settings,
+    liveRegistry,
+    activeCliProcesses,
+    forceManualTrigger: Boolean(options.forceManualTrigger),
+    excludeClaimerIds: options.excludeClaimerIds || []
+  });
+
+  if (decision.action === 'cli') {
+    executeTaskWithCliAgent(taskId, {
+      ...options,
+      allowCliDispatch: true,
+      cliCommandOverride: decision.worker && decision.worker.command ? decision.worker.command : undefined,
+      dispatchWorker: decision.worker || null,
+      fallbackFromOfflineTarget: decision.fallbackFromOfflineTarget || null
+    });
+    return decision;
+  }
+
+  if (decision.action === 'sentinel' && decision.worker) {
+    const routedAt = new Date().toISOString();
+    task.dispatchRoute = {
+      channel: 'desktop_ai',
+      workerId: decision.worker.id,
+      targetClaimerId: decision.worker.claimerId,
+      targetAgent: decision.worker.targetAgent || 'all',
+      model: decision.worker.model || '',
+      label: decision.worker.label || decision.worker.targetAgent || 'Desktop AI',
+      routedAt,
+      fallbackFromOfflineTarget: decision.fallbackFromOfflineTarget || null
+    };
+    if (decision.fallbackFromOfflineTarget) {
+      const prevLog = normalizeLogText(task.executionLog);
+      task.executionLog = `${prevLog}\n[${routedAt}] ⚡ [活分配補位] 目標「${decision.fallbackFromOfflineTarget}」離線或忙碌，自動改派線上「${task.dispatchRoute.label}」\n`;
+    }
+    writeTasks(tasks);
+    appendTaskEvent({
+      taskId,
+      type: 'task_routed_to_sentinel',
+      workerId: decision.worker.id,
+      targetClaimerId: decision.worker.claimerId,
+      model: decision.worker.model || '',
+      fallbackFromOfflineTarget: decision.fallbackFromOfflineTarget || null
+    });
+    broadcastSse('task-update', { taskId, status: 'in_progress', dispatchRoute: task.dispatchRoute });
+
+    if (resolveEffectiveDispatchMode(settings) === 'hybrid' && decision.failoverMs > 0) {
+      const priorExcluded = Array.isArray(options.excludeClaimerIds) ? options.excludeClaimerIds : [];
+      const nextExcluded = [...priorExcluded, decision.worker.claimerId].filter(Boolean);
+      scheduleSentinelFailover(taskId, decision.failoverMs, () => {
+        const freshTasks = readTasks();
+        const freshTask = freshTasks.find(t => t && t.id === taskId);
+        if (!freshTask || freshTask.status !== 'in_progress') return;
+        if (isTaskClaimAlive(freshTask) || activeCliProcesses.has(taskId)) return;
+        if (freshTask.awaitingInput || (Array.isArray(freshTask.pendingQuestions) && freshTask.pendingQuestions.length > 0)) return;
+        if (freshTask.requiresConfirmation && freshTask.executionPlan && String(freshTask.executionPlan).trim()) return;
+
+        const failoverAt = new Date().toISOString();
+        const prevLog = normalizeLogText(freshTask.executionLog);
+        freshTask.executionLog = `${prevLog}\n[${failoverAt}] 🔄 [Live Failover] 哨兵「${decision.worker.label}」逾時未認領，自動轉派其他運作中模型...\n`;
+        writeTasks(freshTasks);
+        appendTaskEvent({
+          taskId,
+          type: 'sentinel_failover_triggered',
+          failedClaimerId: decision.worker.claimerId
+        });
+        dispatchTaskOnInProgress(taskId, { excludeClaimerIds: nextExcluded });
+      });
+    }
+    return decision;
+  }
+
+  return decision;
 }
 
 // 狀態對齊與補正機制 (Auto-Reconciliation)
@@ -1650,6 +1806,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ success: true, message: 'Server restarting...' }));
     setTimeout(() => {
+      clearAllFailoverTimers();
       cleanupAllCliProcesses(activeCliProcesses);
       process.exit(0);
     }, 500);
@@ -1676,6 +1833,9 @@ const server = http.createServer((req, res) => {
             active.push({
               pid,
               targetAgent: info.targetAgent || 'all',
+              model: info.model || '',
+              label: info.label || '',
+              claimerId: info.claimerId || '',
               tiers: Array.isArray(info.tiers) ? info.tiers : [],
               startedAt: info.startedAt || ''
             });
@@ -1689,10 +1849,33 @@ const server = http.createServer((req, res) => {
     return active;
   }
 
-  // 系統設定 (CLI Agent 開關與指令)
-  if (pathname === '/api/settings' && req.method === 'GET') {
+  function buildLiveAgentsSnapshot(targetSettings = readSettings()) {
+    return discoverLiveWorkers({
+      dataDir: resolveDataDir(),
+      settings: targetSettings,
+      tasks: readTasks(),
+      activeCliProcesses,
+      customEnv: buildCustomEnv()
+    });
+  }
+
+  // 即時盤點所有運作中 Desktop 哨兵與本機就緒 CLI 模型
+  if (pathname === '/api/agents/live' && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ...readSettings(), activeSentinels: listActiveSentinels() }));
+    res.end(JSON.stringify(buildLiveAgentsSnapshot()));
+    return;
+  }
+
+  // 系統設定 (CLI Agent / Desktop AI 哨兵 / 雙軌協同開關與指令)
+  if (pathname === '/api/settings' && req.method === 'GET') {
+    const currentSettings = readSettings();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      ...currentSettings,
+      dispatchMode: resolveEffectiveDispatchMode(currentSettings),
+      activeSentinels: listActiveSentinels(),
+      liveAgents: buildLiveAgentsSnapshot(currentSettings)
+    }));
     return;
   }
 
@@ -1705,6 +1888,21 @@ const server = http.createServer((req, res) => {
         const current = readSettings();
         const oldDir = resolveDataDir();
         const updated = { ...current, ...data };
+        if (data.dispatchMode && ['hybrid', 'cli', 'desktop_ai'].includes(data.dispatchMode)) {
+          updated.dispatchMode = data.dispatchMode;
+          updated.enableCliAgent = data.dispatchMode !== 'desktop_ai';
+        } else if (typeof data.enableCliAgent === 'boolean') {
+          if (current.dispatchMode === 'hybrid' && data.enableCliAgent === false) {
+            updated.dispatchMode = 'desktop_ai';
+          } else if (current.dispatchMode !== 'hybrid') {
+            updated.dispatchMode = data.enableCliAgent ? 'cli' : 'desktop_ai';
+          }
+        } else {
+          updated.dispatchMode = resolveEffectiveDispatchMode(updated);
+        }
+        if (data.cliCommand !== undefined && data.cliCommand !== current.cliCommand) {
+          invalidateCliProbeCache();
+        }
         if (data.dataDirectoryPath && data.dataDirectoryPath !== current.dataDirectoryPath) {
           let newDir = data.dataDirectoryPath.trim();
           if (newDir.startsWith('~')) {
@@ -1714,7 +1912,12 @@ const server = http.createServer((req, res) => {
         }
         writeSettings(updated);
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(updated));
+        res.end(JSON.stringify({
+          ...updated,
+          dispatchMode: resolveEffectiveDispatchMode(updated),
+          activeSentinels: listActiveSentinels(),
+          liveAgents: buildLiveAgentsSnapshot(updated)
+        }));
       } catch (err) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Invalid JSON' }));
@@ -3006,13 +3209,14 @@ function runNativeFolderPicker(promptText, callback) {
               firstQuestion: newTask.pendingQuestions[0].question || ''
             });
           } else if (!workspacePrep.queued) {
-            executeTaskWithCliAgent(newTask.id);
+            dispatchTaskOnInProgress(newTask.id);
           }
         }
 
-        broadcastSse('task-update', { taskId: newTask.id, status: newTask.status });
+        const latestCreatedTask = (newTask.status === 'in_progress') ? (readTasks().find(t => t && t.id === newTask.id) || newTask) : newTask;
+        broadcastSse('task-update', { taskId: latestCreatedTask.id, status: latestCreatedTask.status });
         res.writeHead(201, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(newTask));
+        res.end(JSON.stringify(latestCreatedTask));
       } catch (err) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Invalid JSON' }));
@@ -3092,11 +3296,12 @@ function runNativeFolderPicker(promptText, callback) {
         });
         broadcastSse('task-update', { taskId, status: 'in_progress' });
         if (!workspacePrep.queued) {
-          executeTaskWithCliAgent(taskId);
+          dispatchTaskOnInProgress(taskId);
         }
 
+        const latestAnsweredTask = readTasks().find(t => t && t.id === taskId) || task;
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(task));
+        res.end(JSON.stringify(latestAnsweredTask));
       } catch (err) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: err.message || 'Invalid JSON' }));
@@ -3419,6 +3624,7 @@ function runNativeFolderPicker(promptText, callback) {
           });
         }
         if (data.claimedBy && data.claimedBy !== prevTaskBeforeUpdate.claimedBy) {
+          cancelTaskFailover(taskId);
           appendTaskEvent({
             taskId,
             type: 'task_claimed',
@@ -3476,7 +3682,7 @@ function runNativeFolderPicker(promptText, callback) {
           }
           writeTasks(tasks);
           if (tasks[index].status === 'in_progress' && !workspacePrep.queued && !isTaskAwaitingClarification(tasks[index])) {
-            executeTaskWithCliAgent(taskId);
+            dispatchTaskOnInProgress(taskId);
           }
         }
 
@@ -3487,6 +3693,7 @@ function runNativeFolderPicker(promptText, callback) {
           updatedPendingQuestions.length > 0 &&
           JSON.stringify(prevTaskBeforeUpdate.pendingQuestions || []) !== JSON.stringify(updatedPendingQuestions)
         ) {
+          cancelTaskFailover(taskId);
           tasks[index].awaitingInput = true;
           writeTasks(tasks);
           appendTaskEvent({
@@ -3505,6 +3712,7 @@ function runNativeFolderPicker(promptText, callback) {
 
         // 若任務離開 in_progress，清理自身 queueState 並自動解除被此任務阻塞的排隊任務
         if (prevStatus === 'in_progress' && tasks[index].status !== 'in_progress') {
+          cancelTaskFailover(taskId);
           tasks[index].queueState = null;
           const waitingTasks = tasks.filter(t => t && t.id !== taskId && t.status === 'in_progress' && t.queueState && t.queueState.blockedByTaskId === taskId);
           if (waitingTasks.length > 0) {
@@ -3521,7 +3729,7 @@ function runNativeFolderPicker(promptText, callback) {
             writeTasks(tasks);
             for (const unblockedId of unblockedIds) {
               broadcastSse('task-update', { taskId: unblockedId, status: 'in_progress' });
-              executeTaskWithCliAgent(unblockedId);
+              dispatchTaskOnInProgress(unblockedId);
             }
           } else {
             writeTasks(tasks);
@@ -3533,17 +3741,26 @@ function runNativeFolderPicker(promptText, callback) {
           const proj = projects.find(p => p.id === tasks[index].project);
           const projPath = proj ? proj.path : path.join(PROJECTS_ROOT, tasks[index].project || '');
 
-          if (tasks[index].status === 'in_progress') {
-            syncProjectWorklogForActiveTask(projPath, tasks[index]);
-          } else if (tasks[index].status === 'review' && prevStatus !== 'review') {
-            syncProjectWorklogOnReview(projPath, tasks[index]);
-          } else if (tasks[index].status === 'done' && prevStatus !== 'done') {
-            syncProjectWorklogOnDone(projPath, tasks[index]);
+          const latestDiskTask = !fromArchived ? readTasks().find(t => t && t.id === taskId) : null;
+          const activeTaskState = latestDiskTask
+            ? {
+              ...tasks[index],
+              dispatchRoute: latestDiskTask.dispatchRoute !== undefined ? latestDiskTask.dispatchRoute : tasks[index].dispatchRoute,
+              executedBy: latestDiskTask.executedBy !== undefined ? latestDiskTask.executedBy : tasks[index].executedBy
+            }
+            : tasks[index];
+
+          if (activeTaskState.status === 'in_progress') {
+            syncProjectWorklogForActiveTask(projPath, activeTaskState);
+          } else if (activeTaskState.status === 'review' && prevStatus !== 'review') {
+            syncProjectWorklogOnReview(projPath, activeTaskState);
+          } else if (activeTaskState.status === 'done' && prevStatus !== 'done') {
+            syncProjectWorklogOnDone(projPath, activeTaskState);
           }
           const sliceInfo = scanProjectWorklogAndPlan(projPath, taskId);
 
           let responseTask = {
-            ...tasks[index],
+            ...activeTaskState,
             projectPath: projPath,
             sliceInfo: sliceInfo || undefined
           };
@@ -3675,12 +3892,12 @@ function runNativeFolderPicker(promptText, callback) {
     return;
   }
 
-  // 手動觸發 CLI Agent 執行指定任務
+  // 手動觸發開工引擎執行指定任務
   if (pathname.match(/^\/api\/tasks\/([^/]+)\/trigger-agent$/) && req.method === 'POST') {
     const taskId = decodeURIComponent(pathname.split('/')[3] || '').trim();
-    executeTaskWithCliAgent(taskId);
+    const decision = dispatchTaskOnInProgress(taskId, { forceManualTrigger: true });
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ success: true, message: `CLI Agent 已觸發任務 ${taskId}` }));
+    res.end(JSON.stringify({ success: true, decision, message: `開工引擎已觸發任務 ${taskId}` }));
     return;
   }
 
@@ -4207,8 +4424,8 @@ function runNativeFolderPicker(promptText, callback) {
         const settings = readSettings();
         const rawCliCmd = (settings.cliCommand || DEFAULT_CLI_COMMAND).trim();
 
-        // 若啟用本機 CLI Agent 且未禁止 CLI，嘗試以 CLI Agent 根據實際 diff 產出
-        if (settings.enableCliAgent && bodyData.useCli !== false) {
+        // 若啟用本機 CLI Agent（含雙軌協同）且未禁止 CLI，嘗試以 CLI Agent 根據實際 diff 產出
+        if (resolveEffectiveDispatchMode(settings) !== 'desktop_ai' && bodyData.useCli !== false) {
           const keyChangesStr = Array.isArray(task.keyChanges) ? task.keyChanges.join('\n') : (task.keyChanges || '無');
           const resolutionStr = task.resolution || '無';
           const cliPrompt = `請分析專案 ${task.project} 當前 Git Diff、結構化改動與技能規範，產出符合 Conventional Commit 的 Commit Message。格式第一行必須為「type(scope): subject」，接著空一行，隨後為條列式說明（以 - 開頭）。請只輸出 Commit Message 本身：\n\n【重要原則】：即使任務包含多次 Feedback 修訂，Commit 主旨 (subject) 必須嚴格基於任務原始主軸（標題: ${task.title}），內文 (body) 則綜合全量實際異動項目與歷次修訂成果，嚴禁將主旨退化為單一局部 feedback 的微調！嚴禁填入空泛通用罐頭字串，必須反映實質代碼變更！\n\n【任務資訊】\nID: ${task.id}\n標題: ${task.title}\n需求: ${task.description || '無'}\n解決方案概述: ${resolutionStr}\n\n【結構化改動要點】\n${keyChangesStr}\n\n【異動檔案】\n${mergedModified.join(', ')}\n\n【Git Diff】\n${(diffContent || '').slice(0, 6000)}`;
@@ -5006,6 +5223,7 @@ function runNativeFolderPicker(promptText, callback) {
 
 if (require.main === module) {
   const shutdown = () => {
+    clearAllFailoverTimers();
     cleanupAllCliProcesses(activeCliProcesses);
     process.exit(0);
   };

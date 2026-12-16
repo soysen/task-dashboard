@@ -74,8 +74,10 @@ const {
 } = loadGitNexusDetector();
 const DEFAULT_APP_SUPPORT_DIR = process.env.TASK_DASHBOARD_DATA_DIR || path.join(USER_HOME, 'Library/Application Support/TaskDashboard');
 
-// 解析命令列參數 (例如 node watch-task-gate.js --agent=antigravity --tier=micro,standard 或 --conversationId=conv_123 --replace)
+// 解析命令列參數 (例如 node watch-task-gate.js --agent=antigravity --model=gemini-4-carbon --tier=micro,standard 或 --conversationId=conv_123 --replace)
 let targetAgent = '';
+let targetModel = '';
+let targetLabel = '';
 let targetTiers = [];
 let claimerId = process.env.CONVERSATION_ID || '';
 let replaceExisting = false;
@@ -84,6 +86,12 @@ process.argv.slice(2).forEach(arg => {
     targetAgent = arg.slice(8).trim().toLowerCase();
   } else if (arg.startsWith('-a=')) {
     targetAgent = arg.slice(3).trim().toLowerCase();
+  } else if (arg.startsWith('--model=')) {
+    targetModel = arg.slice(8).trim();
+  } else if (arg.startsWith('-m=')) {
+    targetModel = arg.slice(3).trim();
+  } else if (arg.startsWith('--label=')) {
+    targetLabel = arg.slice(8).trim();
   } else if (arg.startsWith('--tier=') || arg.startsWith('--tiers=')) {
     const raw = arg.split('=')[1] || '';
     targetTiers = raw.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
@@ -97,7 +105,8 @@ process.argv.slice(2).forEach(arg => {
 });
 if (!claimerId) {
   // 使用帶 TTL 的租約識別碼（不以短命哨兵自身 PID 結尾，避免哨兵 exit(0) 喚醒 AI 後立即被誤判為 dead PID 而搶單）
-  claimerId = `${targetAgent || 'sentinel'}:lease-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const modelSlug = targetModel ? `:${targetModel.toLowerCase().replace(/[^a-z0-9._-]+/g, '_')}` : '';
+  claimerId = `${targetAgent || 'sentinel'}${modelSlug}:lease-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
 // 1. 動態解析真實資料庫目錄 (Single Source of Truth)
@@ -318,11 +327,22 @@ function normalizeSentinelProviderFamily(rawAgent) {
   return clean;
 }
 
-function isSentinelAgentMatch(taskAgent, sentinelAgent) {
+function isSentinelAgentMatch(taskAgent, sentinelAgent, sentinelModel = '', sentinelClaimerId = '') {
   const cleanTask = String(taskAgent || '').trim().toLowerCase();
   const cleanTarget = String(sentinelAgent || '').trim().toLowerCase();
+  if (cleanTask === 'cli' || cleanTask.startsWith('cli:')) return false;
+  if (cleanTask.startsWith('sentinel:')) {
+    const targetRef = cleanTask.slice('sentinel:'.length).trim();
+    if (!targetRef || targetRef === 'all' || targetRef === 'auto') return true;
+    if (sentinelClaimerId && targetRef === String(sentinelClaimerId).trim().toLowerCase()) return true;
+    if (cleanTarget && (targetRef === cleanTarget || normalizeSentinelProviderFamily(targetRef) === normalizeSentinelProviderFamily(cleanTarget))) {
+      return true;
+    }
+    if (sentinelModel && targetRef === String(sentinelModel).trim().toLowerCase()) return true;
+    return false;
+  }
   if (!cleanTarget) return true;
-  if (!cleanTask || cleanTask === 'all' || cleanTask === 'universal') return true;
+  if (!cleanTask || cleanTask === 'all' || cleanTask === 'universal' || cleanTask === 'auto') return true;
   if (cleanTask === cleanTarget) return true;
   return normalizeSentinelProviderFamily(cleanTask) === normalizeSentinelProviderFamily(cleanTarget);
 }
@@ -342,10 +362,16 @@ function findActionableTask() {
       if (!t.requestCommitGen && isTaskCircuitBroken(t)) return false;
 
       const taskTier = determineTaskTier(t);
+      const taskAgent = (t.assignedAgent || t.assignee || '').trim().toLowerCase();
+
+      // 指定給 CLI 的任務不可被哨兵搶單
+      if (!t.requestCommitGen && (taskAgent === 'cli' || taskAgent.startsWith('cli:'))) {
+        return false;
+      }
+
       // 若哨兵指定了 --agent，檢查任務的 assignee / assignedAgent 與能力角色是否符合
       if (targetAgent) {
-        const taskAgent = (t.assignedAgent || t.assignee || '').trim().toLowerCase();
-        const isGenericTaskAgent = !taskAgent || taskAgent === 'all' || taskAgent === 'universal';
+        const isGenericTaskAgent = !taskAgent || taskAgent === 'all' || taskAgent === 'universal' || taskAgent === 'auto';
         const isPlannerRole = targetAgent === 'orchestrator' || targetAgent === 'planner';
         const isFastRole = targetAgent === 'hydrogen' || targetAgent === 'fast' || targetAgent === 'direct';
 
@@ -365,11 +391,27 @@ function findActionableTask() {
           }
         } else {
           // 若任務有明確指定 agent 且不相符，跳過不認領（支援 Copilot / Antigravity / Claude / Codex 常見別名）
-          if (!isSentinelAgentMatch(taskAgent, targetAgent)) {
+          if (!isSentinelAgentMatch(taskAgent, targetAgent, targetModel, claimerId)) {
             return false;
           }
         }
+      } else if (taskAgent.startsWith('sentinel:')) {
+        if (!isSentinelAgentMatch(taskAgent, '', targetModel, claimerId)) {
+          return false;
+        }
       }
+
+      // 尊重統一派工路由的目標通道與優先視窗（防搶單 + 保留 Failover 接手窗口）
+      if (!t.requestCommitGen && t.dispatchRoute && typeof t.dispatchRoute === 'object') {
+        const routeAgeMs = t.dispatchRoute.routedAt ? (Date.now() - Date.parse(t.dispatchRoute.routedAt)) : Infinity;
+        if (t.dispatchRoute.channel === 'cli' && Number.isFinite(routeAgeMs) && routeAgeMs < 15000) {
+          return false;
+        }
+        if (t.dispatchRoute.targetClaimerId && t.dispatchRoute.targetClaimerId !== claimerId && Number.isFinite(routeAgeMs) && routeAgeMs < 12000) {
+          return false;
+        }
+      }
+
       // 若哨兵顯式指定 --tier 過濾，非 Commit 產出請求時僅認領指定階層任務
       if (targetTiers.length > 0 && !t.requestCommitGen) {
         if (!targetTiers.includes(taskTier)) {
@@ -403,7 +445,10 @@ function sleepSyncMs(ms) {
 }
 
 function getSentinelLockPath() {
-  const scopeKey = ((targetAgent || 'all') + (targetTiers.length ? `-${targetTiers.join('_')}` : '')).replace(/[^a-z0-9_-]/gi, '_');
+  const scopeParts = [targetAgent || 'all'];
+  if (targetModel) scopeParts.push(targetModel);
+  if (targetTiers.length) scopeParts.push(targetTiers.join('_'));
+  const scopeKey = scopeParts.join('-').replace(/[^a-z0-9_-]/gi, '_');
   return path.join(getDataDir(), `sentinel-${scopeKey}.lock`);
 }
 
@@ -428,6 +473,8 @@ function acquireSentinelSingletonLock({ replace = replaceExisting } = {}) {
     pid: process.pid,
     startedAt: new Date().toISOString(),
     targetAgent: targetAgent || 'all',
+    model: targetModel || '',
+    label: targetLabel || '',
     tiers: targetTiers,
     claimerId
   }, null, 2), 'utf8');
@@ -929,7 +976,8 @@ if (require.main === module) {
     cleanupAndExit(0);
   }
 
-  console.log(`[WATCHER_ACTIVE] 任務哨兵已啟動 (指定 Agent: ${targetAgent || '全部通用'})，監聽目標: ${TASKS_FILE}`);
+  const modelTag = targetModel ? `, Model: ${targetModel}` : '';
+  console.log(`[WATCHER_ACTIVE] 任務哨兵已啟動 (指定 Agent: ${targetAgent || '全部通用'}${modelTag})，監聽目標: ${TASKS_FILE}`);
   console.log(`[WATCHER_WAITING] 靜默守候中 (0 Token 消耗)，等待${targetAgent ? ` [${targetAgent}] ` : ''}任務切換為 in_progress 或請求產出 Commit 訊息...`);
 
   let debounceTimer = null;

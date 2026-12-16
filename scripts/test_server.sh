@@ -2730,6 +2730,7 @@ node "$PROJECT_DIR/scripts/test_execution_logs.js"
 node "$PROJECT_DIR/scripts/test_cli_runner.js"
 node "$PROJECT_DIR/scripts/test_worktree_diff.js"
 node "$PROJECT_DIR/scripts/test_confirm_and_wakeup_flow.js"
+node "$PROJECT_DIR/scripts/test_unified_dispatch.js"
 
 echo "🎉 所有後端 API 整合測試與前端核心狀態防線測試順利通過！"
 

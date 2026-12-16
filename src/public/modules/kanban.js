@@ -331,9 +331,27 @@ import {
                 }
                 const prog = getTaskSliceProgress(t);
                 const percent = (prog && prog.total > 0) ? Math.round((prog.completed / prog.total) * 100) : 0;
-                const statusText = (t.queueState && t.queueState.blockedByTaskId)
-                  ? `排隊等待 ${escapeHtml(t.queueState.blockedByTaskId)}`
-                  : (settings.enableCliAgent ? `CLI (${escapeHtml(settings.cliCommand || 'copilot')}) 執行中` : 'AI 輪巡中');
+                const statusText = (() => {
+                  if (t.queueState && t.queueState.blockedByTaskId) {
+                    return `排隊等待 ${escapeHtml(t.queueState.blockedByTaskId)}`;
+                  }
+                  const claimedByStr = String(t.claimedBy || '');
+                  const route = t.dispatchRoute && typeof t.dispatchRoute === 'object' ? t.dispatchRoute : null;
+                  if (claimedByStr.startsWith('cli:') || (route && route.channel === 'cli' && settings.enableCliAgent)) {
+                    const cliLabel = (route && route.label) ? route.label : `CLI (${settings.cliCommand || 'copilot'})`;
+                    return `${escapeHtml(cliLabel)} 執行中`;
+                  }
+                  if (claimedByStr) {
+                    const desktopLabel = (route && route.label) ? route.label : claimedByStr.split(':')[0];
+                    return `Desktop AI (${escapeHtml(desktopLabel)}) 執行中`;
+                  }
+                  if (route && route.channel === 'desktop_ai') {
+                    return `喚醒哨兵 (${escapeHtml(route.label || route.targetAgent || 'Desktop AI')}) 中`;
+                  }
+                  return (settings.enableCliAgent && settings.dispatchMode !== 'hybrid')
+                    ? `CLI (${escapeHtml(settings.cliCommand || 'copilot')}) 執行中`
+                    : 'AI 輪巡中';
+                })();
                 return `
                   <div class="td-surface-panel rounded-lg px-2 py-1.5 space-y-1 text-[10px] text-slate-700 dark:text-slate-200">
                     <div class="flex items-center justify-between gap-1.5">
@@ -737,8 +755,16 @@ import {
                 }
                 renderKanban();
                 renderMetrics();
-                if (toStatus === 'in_progress' && settings.enableCliAgent) {
-                  showToast(`已將 ${taskId} 移至進行中，CLI Agent 正在執行...`);
+                if (toStatus === 'in_progress') {
+                  const movedTask = tasks.find(t => t.id === taskId);
+                  const route = movedTask && movedTask.dispatchRoute;
+                  if (route && route.channel === 'desktop_ai') {
+                    showToast(`已將 ${taskId} 移至進行中，正喚醒 ${route.label || 'Desktop 哨兵'}...`);
+                  } else if (route && route.channel === 'cli') {
+                    showToast(`已將 ${taskId} 移至進行中，${route.label || 'CLI Agent'} 正在執行...`);
+                  } else if (settings.dispatchMode === 'hybrid' || settings.enableCliAgent) {
+                    showToast(`已將 ${taskId} 移至進行中，開工引擎已啟動分配...`);
+                  }
                 }
               } catch (err) {
                 console.error('Failed to move task:', err);
