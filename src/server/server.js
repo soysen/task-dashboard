@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const url = require('url');
 const { exec, execFile, execFileSync, execSync, spawn } = require('child_process');
+const { runReviewVerification } = require('./services/reviewVerification');
 
 const os = require('os');
 const {
@@ -912,6 +913,10 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
   const rawProviderName = cliProviderHint ? (normalizeProviderFamily(cliProviderHint) || cliProviderHint) : 'custom';
   const cliProviderName = String(rawProviderName).replace(/[^a-z0-9_-]/gi, '') || 'cli';
   const preClaimAt = new Date().toISOString();
+  if (task.liveStatus && typeof task.liveStatus.text === 'string' &&
+      task.liveStatus.text.startsWith('⛔ [Review Gate 攔截]')) {
+    task.liveStatus = null;
+  }
   task.claimedBy = `cli:${cliProviderName === 'all' ? 'cli' : cliProviderName}-${process.pid}`;
   task.claimedAt = preClaimAt;
   task.dispatchRoute = {
@@ -1116,6 +1121,7 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
       lastLine: 'CLI Agent 行程已啟動，開始分析任務...',
       liveModifiedFiles: []
     });
+    const activeRun = activeCliProcesses.get(taskId);
 
     // 延遲 3 秒為 CLI Session 自動辨識並回寫（確保 SQLite / 專案檔案已生成）
     setTimeout(() => {
@@ -1183,13 +1189,13 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
 
     child.on('close', (code, signal) => {
       clearTimeout(timeoutTimer);
-      activeCliProcesses.delete(taskId);
       captureAndTagCliSession(bin, taskId, task.title, projPath, procStartTime, liveOutputBuffer);
 
       console.log(' [CLI Agent 引擎] 任務 ' + taskId + ' 行程結束 (Code: ' + code + ', Signal: ' + signal + ')，執行智慧交付驗收...');
 
       // 等待日誌落盤；記憶體緩衝僅供即時狀態，不能當作完整交付證據。
       const finalizeRun = () => {
+        if (activeCliProcesses.get(taskId) !== activeRun) return;
         let runOutput = '';
         let logReadError = null;
         try {
@@ -1199,11 +1205,20 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
           logReadError = err;
           console.error(' [CLI Agent 引擎] 日誌讀取失敗 (Task: ' + taskId + '):', err);
         }
-        // Smart Git Delivery Gate: 檢查專案是否產出變更 (支援 Worktree 隔離工作區)
+        const preCheckTasks = readTasks();
+        const preCheckTask = preCheckTasks.find(t => t.id === taskId);
+        const shouldVerify = preCheckTask && preCheckTask.status === 'in_progress' &&
+          !preCheckTask.requiresConfirmation && !isTaskAwaitingClarification(preCheckTask) &&
+          !logWriteError && !logReadError && !isTimedOut && code === 0 &&
+          !hasOutputErrors && !errorKeywords.test(runOutput);
+        const finishWithVerification = (verification) => {
+        // 驗證可能修改工作區，必須在驗證結束後重新收集 Diff。
         collectGitDiff(execPath, customEnv, (modifiedList, diffContent) => {
+          if (activeCliProcesses.get(taskId) !== activeRun) return;
+          activeCliProcesses.delete(taskId);
           const updatedTasks = readTasks();
           const curTask = updatedTasks.find(t => t.id === taskId);
-          if (!curTask) return;
+          if (!curTask || curTask.status !== 'in_progress') return;
 
           curTask.assignee = 'CLI';
           curTask.updatedAt = new Date().toISOString();
@@ -1213,7 +1228,8 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
             : (logError ? '\n[CLI Output] 本輪輸出無法完整取得。\n' : '\n[CLI Output] 本輪未產生 stdout/stderr。\n');
           curTask.executionLog = (curTask.executionLog || '') +
             '\n[CLI Result] Exit code: ' + code + ', Signal: ' + (signal || 'none') + '\n' + outputLog +
-            (logError ? '\n[CLI Log Error] 完整執行輸出無法保存: ' + logError.message + '\n' : '');
+            (logError ? '\n[CLI Log Error] 完整執行輸出無法保存: ' + logError.message + '\n' : '') +
+            (verification && verification.evidence ? '\n' + verification.evidence : '');
 
           const hasGitChanges = Array.isArray(modifiedList) && modifiedList.length > 0;
 
@@ -1264,13 +1280,14 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
             return;
           }
 
-          if (isSuccess && hasGitChanges) {
-            const gateCheck = validateExecutionLog(runOutput);
+          if (isSuccess) {
+            const gateCheck = validateExecutionLog(runOutput + (verification?.evidence || ''));
             const hasTestFailureEvidence = /(?:Exit\s*Code\s*[:：]\s*[1-9]\d*|Tests?\s*:\s*\d+\s*failed|Test\s+Suites:\s*\d+\s*failed|❌\s*(?:Validation|Verification|Review\s+gate)\s+Failed)/i.test(runOutput || '');
-            if (!gateCheck.valid || hasTestFailureEvidence) {
+            if (!verification || !verification.ok || !gateCheck.valid || hasTestFailureEvidence) {
               const gateReason = hasTestFailureEvidence
                 ? 'CLI 輸出顯示測試或驗證失敗 (非 0 退出碼 / failed)，禁止進入 Review。'
-                : gateCheck.reason;
+                : (!verification ? '未執行專案驗證，禁止進入 Review。'
+                  : !verification.ok ? verification.reason : gateCheck.reason);
               appendTaskEvent({
                 taskId,
                 type: 'review_gate_rejected',
@@ -1290,11 +1307,13 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
                 '\n[' + new Date().toISOString() + '] ⛔ [Review Gate 攔截] (GATE-001) ' + gateReason + '\n----------------------------------------\n';
               writeTasks(updatedTasks);
               syncToMarkdown(updatedTasks);
-              broadcastSse('task-error', { taskId, error: gateReason });
+              broadcastSse('task-error', { taskId, error: gateReason, outcome: 'review_gate_rejected' });
               console.warn(`⛔ [CLI Agent 引擎] 任務 ${taskId} 未通過 GATE-001 審核證據檢核 (${gateReason})，已攔截推進 Review。`);
               return;
             }
+          }
 
+          if (isSuccess && hasGitChanges) {
             // 判定成功且有檔案修改：推進至 review
             const endLog = '\n[' + new Date().toISOString() + ']  CLI Agent 執行完畢 (Exit code: ' + (code !== null ? code : '0') + ')\n' +
               'Signal: ' + (signal || 'none') + '\n' +
@@ -1349,7 +1368,7 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
               curTask.claimedAt = null;
               writeTasks(updatedTasks);
               syncToMarkdown(updatedTasks);
-              broadcastSse('task-error', { taskId, error: reasonMsg });
+              broadcastSse('task-error', { taskId, error: reasonMsg, outcome: 'retrying', retryCount: retryCount + 1, maxRetries: 2 });
               setTimeout(() => executeTaskWithCliAgent(taskId, { allowCliDispatch: true, cliCommandOverride: rawCliCmd, dispatchWorker: options.dispatchWorker }), 5000);
             } else {
               const nextFixRound = Number(curTask.fixRoundCount || 0) + 1;
@@ -1384,11 +1403,34 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
               curTask._retryCount = 0;
               writeTasks(updatedTasks);
               syncToMarkdown(updatedTasks);
-              broadcastSse('task-error', { taskId, error: reasonMsg });
+              broadcastSse('task-error', { taskId, error: reasonMsg, outcome: 'stopped' });
               console.error(' [CLI Agent 引擎] 任務 ' + taskId + ' 執行中斷，狀態: ' + curTask.status);
             }
           }
         }, { baseCommit: task.baseCommit, baseBranch: task.baseBranch });
+        };
+        if (!shouldVerify) {
+          finishWithVerification(null);
+          return;
+        }
+        const detectedCommand = scanProjectGithubInfo(execPath).harness.command || '';
+        const verificationCommand = detectedCommand === 'npx nx test' ? 'npx --no-install nx test' : detectedCommand;
+        const procInfo = activeCliProcesses.get(taskId);
+        if (procInfo) procInfo.lastLine = 'CLI 已結束，正在執行 Review 專案驗證...';
+        runReviewVerification({
+          command: verificationCommand,
+          cwd: execPath,
+          env: customEnv,
+          logFile,
+          timeoutMs: CLI_TIMEOUT_MS,
+          onStart: verificationChild => {
+            const active = activeCliProcesses.get(taskId);
+            if (active) {
+              active.child = verificationChild;
+              active.lastLine = `正在驗證: ${verificationCommand}`;
+            }
+          }
+        }, finishWithVerification);
       };
       if (logStream.closed) {
         finalizeRun();
@@ -1526,9 +1568,12 @@ function reconcileTasks() {
       const projPath = proj ? proj.path : path.join(PROJECTS_ROOT, t.project || '');
       const gitTargetDir = resolveTaskGitWorkDir(t, projPath);
       collectGitDiff(gitTargetDir, customEnv, (modifiedList, diffContent) => {
+        if (activeCliProcesses.has(t.id)) return;
         const freshTasks = readTasks();
         const target = freshTasks.find(item => item.id === t.id && item.status === 'in_progress');
         if (!target) return;
+        if (target.liveStatus && typeof target.liveStatus.text === 'string' &&
+            target.liveStatus.text.startsWith('⛔ [Review Gate 攔截]')) return;
 
         const logFile = path.join(getLogsDir(), `${t.id}.log`);
         let logContent = '';

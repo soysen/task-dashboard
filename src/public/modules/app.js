@@ -227,6 +227,39 @@ import {
       if (box) box.classList.add('hidden');
     }
 
+    function showTaskErrorNotification(data) {
+      const container = document.getElementById('taskErrorNotifications');
+      if (!container) return;
+
+      const card = document.createElement('div');
+      card.className = 'bg-red-50 dark:bg-slate-900 border-2 border-red-500 rounded-xl shadow-xl p-3 text-xs text-slate-800 dark:text-slate-100 space-y-2';
+      const title = document.createElement('p');
+      title.className = 'font-bold text-red-800 dark:text-red-300';
+      const outcome = data.outcome === 'review_gate_rejected' ? 'Review 門禁攔截'
+        : data.outcome === 'retrying' ? `執行異常，正在重試 (${data.retryCount}/${data.maxRetries})`
+        : data.outcome === 'stopped' ? '執行中斷，已停止自動重試'
+        : '執行發生異常';
+      title.textContent = `任務 ${data.taskId}：${outcome}`;
+      const reason = document.createElement('p');
+      reason.className = 'whitespace-pre-wrap break-words';
+      reason.textContent = data.error || '未提供錯誤原因，請查看任務執行紀錄。';
+      const actions = document.createElement('div');
+      actions.className = 'flex justify-end gap-2';
+      const open = document.createElement('button');
+      open.type = 'button';
+      open.className = 'px-3 py-1 rounded-lg bg-red-700 text-white font-bold';
+      open.textContent = '查看任務';
+      open.addEventListener('click', () => openModalForEdit(data.taskId));
+      const dismiss = document.createElement('button');
+      dismiss.type = 'button';
+      dismiss.className = 'px-3 py-1 rounded-lg bg-slate-200 dark:bg-slate-700';
+      dismiss.textContent = '關閉';
+      dismiss.addEventListener('click', () => card.remove());
+      actions.append(open, dismiss);
+      card.append(title, reason, actions);
+      container.append(card);
+    }
+
     function openTaskFromNativeNotification(taskId) {
       if (taskId) {
         openModalForEdit(taskId);
@@ -2133,7 +2166,7 @@ ${nodeCmd} "${gateScriptPath}"${modelFlag}${tierFlag}${sharedInstructions}`;
       evtSource.addEventListener('task-error', (e) => {
         const data = JSON.parse(e.data);
         console.error('[SSE] task-error:', data.taskId, data.error);
-        showToast(`任務 ${data.taskId} CLI Agent 執行失敗，正在重試...`);
+        showTaskErrorNotification(data);
         loadData();
       });
       evtSource.addEventListener('git-accounts-updated', (e) => {

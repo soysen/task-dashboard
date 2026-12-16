@@ -3,8 +3,10 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
+const http = require('node:http');
 const { spawn, execFileSync } = require('node:child_process');
 const { once } = require('node:events');
+const { runReviewVerification } = require('../src/server/services/reviewVerification');
 const {
   formatStructuredExecutionLog,
   validateExecutionLog,
@@ -27,6 +29,16 @@ function runFixture() {
     return;
   }
   if (mode === 'empty' || mode === 'log-write-error') return;
+  if (mode === 'gate') {
+    fs.writeFileSync('gate-result.txt', 'fixture change\n');
+    process.stdout.write('已經依照需求完成修改，bash scripts/harness_check.sh 通過，但工具輸出未包含在摘要中。\n');
+    return;
+  }
+  if (mode === 'gate-cli-failed') {
+    fs.writeFileSync('gate-result.txt', 'fixture change\n');
+    process.stdout.write('驗證過程顯示先前測試失敗。\nExit Code: 1\n');
+    return;
+  }
   if (mode === 'changes') fs.writeFileSync('result.txt', 'fixture change\n');
   const output = 'BEGIN-DETAIL\n' + '執行細節 <script>alert("test")</script>\t✓\n'.repeat(5000) + 'END-DETAIL\n';
   process.stdout.write((mode === 'early-error' ? 'HTTP 429\n' : '') + output, () => {
@@ -66,16 +78,46 @@ async function main() {
   const dataDir = path.join(temp, 'data');
   const project = path.join(temp, 'project');
   const gitProject = path.join(temp, 'git-project');
+  const gateProject = path.join(temp, 'gate-project');
+  const failedGateProject = path.join(temp, 'failed-gate-project');
+  const missingGateProject = path.join(temp, 'missing-gate-project');
+  const slowGateProject = path.join(temp, 'slow-gate-project');
   fs.mkdirSync(dataDir);
   fs.mkdirSync(project);
   fs.mkdirSync(gitProject);
+  fs.mkdirSync(gateProject);
+  fs.mkdirSync(failedGateProject);
+  fs.mkdirSync(missingGateProject);
+  fs.mkdirSync(slowGateProject);
   execFileSync('git', ['init', '-q', gitProject]);
+  execFileSync('git', ['init', '-q', gateProject]);
+  execFileSync('git', ['init', '-q', failedGateProject]);
+  execFileSync('git', ['init', '-q', missingGateProject]);
+  execFileSync('git', ['init', '-q', slowGateProject]);
+  for (const dir of [project, gitProject, gateProject, failedGateProject, slowGateProject]) {
+    fs.mkdirSync(path.join(dir, 'scripts'));
+    fs.writeFileSync(path.join(dir, 'scripts', 'harness_check.sh'),
+      dir === failedGateProject ? 'echo VERIFY-FAILED; exit 7\n'
+        : dir === slowGateProject ? 'sleep 1; echo verified > verifier-output.txt; echo VERIFY-PASSED\n' : 'echo VERIFY-PASSED\n');
+  }
+  const timeoutLog = path.join(temp, 'timeout.log');
+  fs.writeFileSync(timeoutLog, '');
+  const timeoutResult = await new Promise(resolve => runReviewVerification({
+    command: 'sleep 5', cwd: project, env: process.env, logFile: timeoutLog,
+    timeoutMs: 100, onStart: () => {}
+  }, resolve));
+  assert.equal(timeoutResult.ok, false);
+  assert(timeoutResult.reason.includes('逾時'));
   const stub = path.join(temp, 'fixture.js');
   fs.writeFileSync(stub, `(${runFixture.toString()})();\n`);
   fs.writeFileSync(path.join(dataDir, 'tasks.json'), '[]');
   fs.writeFileSync(path.join(dataDir, 'projects.json'), JSON.stringify([
     { id: 'logs', name: 'logs', path: project },
-    { id: 'changes', name: 'changes', path: gitProject }
+    { id: 'changes', name: 'changes', path: gitProject },
+    { id: 'gate', name: 'gate', path: gateProject },
+    { id: 'failed-gate', name: 'failed-gate', path: failedGateProject },
+    { id: 'missing-gate', name: 'missing-gate', path: missingGateProject },
+    { id: 'slow-gate', name: 'slow-gate', path: slowGateProject }
   ]));
   const settingsFile = path.join(dataDir, 'settings.json');
   const setMode = mode => fs.writeFileSync(settingsFile, JSON.stringify({
@@ -99,6 +141,8 @@ async function main() {
   server.stderr.on('data', chunk => { diagnostics += chunk; });
   const serverClosed = once(server, 'close');
   const base = `http://127.0.0.1:${port}`;
+  let eventRequest;
+  const taskErrors = [];
   async function request(route, method = 'GET', body) {
     const response = await fetch(base + route, {
       method,
@@ -126,6 +170,25 @@ async function main() {
         return false;
       }
     }, 'server startup');
+    await new Promise((resolve, reject) => {
+      eventRequest = http.get(base + '/api/events', response => {
+        let buffer = '';
+        response.setEncoding('utf8');
+        response.on('data', chunk => {
+          buffer += chunk;
+          let end;
+          while ((end = buffer.indexOf('\n\n')) !== -1) {
+            const event = buffer.slice(0, end);
+            buffer = buffer.slice(end + 2);
+            if (event.startsWith('event: task-error\n')) {
+              taskErrors.push(JSON.parse(event.slice(event.indexOf('\ndata: ') + 7)));
+            }
+          }
+        });
+        resolve();
+      });
+      eventRequest.on('error', reject);
+    });
     for (const mode of ['success', 'changes', 'plan', 'failure', 'early-error', 'empty', 'log-write-error']) {
       setMode(mode);
       const created = await (await request('/api/tasks', 'POST', {
@@ -173,17 +236,93 @@ async function main() {
       } else if (mode === 'failure') {
         assert(task.executionLog.includes('Exit code: 3'));
         assert(task.executionLog.includes('重試 (2/2)'));
+        await waitFor(() => taskErrors.filter(event => event.taskId === created.id).length === 3, 'failure SSE events');
+        const errors = taskErrors.filter(event => event.taskId === created.id);
+        assert.deepEqual(errors.map(event => event.outcome), ['retrying', 'retrying', 'stopped']);
+        assert.deepEqual(errors.slice(0, 2).map(event => [event.retryCount, event.maxRetries]), [[1, 2], [2, 2]]);
       } else if (mode === 'early-error') {
         assert(task.executionLog.includes('HTTP 429'), 'Early errors remain visible beyond live buffer cap');
       } else {
         assert(task.executionLog.includes('Exit code: 0'));
         assert(!task.executionLog.includes('代碼檢核/測試無誤'), 'Exit 0 alone does not prove checks passed');
       }
+      if (['success', 'changes', 'empty'].includes(mode)) {
+        assert(task.executionLog.includes('VERIFY-PASSED'), 'Persist independently captured verification output');
+        assert(task.executionLog.includes('驗證指令: bash scripts/harness_check.sh'));
+      }
       if (mode === 'changes') assert(task.modifiedFiles.includes('result.txt'));
       const apiTasks = await (await request('/api/tasks')).json();
       assert.equal(apiTasks.find(t => t.id === created.id).executionLog, task.executionLog, 'API preserves saved log');
       console.log(`PASS execution logs: ${mode}`);
     }
+
+    setMode('gate');
+    const verifiedTask = await (await request('/api/tasks', 'POST', {
+      title: 'CLI review gate notification', project: 'gate', status: 'todo'
+    })).json();
+    await request(`/api/tasks/${verifiedTask.id}`, 'PATCH', { status: 'in_progress' });
+    const readStoredTask = id => JSON.parse(fs.readFileSync(path.join(dataDir, 'tasks.json'), 'utf8')).find(t => t.id === id);
+    await waitFor(() => readStoredTask(verifiedTask.id).status === 'review', 'independent verification succeeds');
+    assert(readStoredTask(verifiedTask.id).executionLog.includes('VERIFY-PASSED'));
+    assert(!taskErrors.some(event => event.taskId === verifiedTask.id));
+
+    setMode('gate-cli-failed');
+    const failedEvidenceTask = await (await request('/api/tasks', 'POST', {
+      title: 'CLI reported failed verification', project: 'gate', status: 'todo'
+    })).json();
+    await request(`/api/tasks/${failedEvidenceTask.id}`, 'PATCH', { status: 'in_progress' });
+    await waitFor(() => taskErrors.some(event => event.taskId === failedEvidenceTask.id), 'CLI failure evidence gate');
+    assert.equal(readStoredTask(failedEvidenceTask.id).status, 'in_progress');
+    assert(taskErrors.find(event => event.taskId === failedEvidenceTask.id).error.includes('測試或驗證失敗'));
+    setMode('gate');
+
+    for (const [projectId, reason] of [['failed-gate', 'Exit code: 7'], ['missing-gate', '找不到此工作區']]) {
+      const blockedTask = await (await request('/api/tasks', 'POST', {
+        title: 'CLI review validation failure', project: projectId, status: 'todo'
+      })).json();
+      await request(`/api/tasks/${blockedTask.id}`, 'PATCH', { status: 'in_progress' });
+      await waitFor(() => taskErrors.some(event => event.taskId === blockedTask.id), `${projectId} gate SSE event`);
+      const blockedEvent = taskErrors.find(event => event.taskId === blockedTask.id);
+      assert.equal(blockedEvent.outcome, 'review_gate_rejected');
+      assert(blockedEvent.error.includes(reason));
+      const blockedState = readStoredTask(blockedTask.id);
+      assert.equal(blockedState.status, 'in_progress');
+      assert(blockedState.executionLog.includes(blockedEvent.error));
+      if (projectId === 'failed-gate') assert(blockedState.executionLog.includes('VERIFY-FAILED'));
+      const allTasks = JSON.parse(fs.readFileSync(path.join(dataDir, 'tasks.json'), 'utf8'));
+      allTasks.find(t => t.id === blockedTask.id).updatedAt = '2020-01-01T00:00:00.000Z';
+      fs.writeFileSync(path.join(dataDir, 'tasks.json'), JSON.stringify(allTasks));
+      fs.appendFileSync(path.join(dataDir, 'logs', `${blockedTask.id}.log`), '\nCLI Agent 執行完畢\n');
+      await request('/api/inspect');
+      await sleep(250);
+      assert.equal(readStoredTask(blockedTask.id).status, 'in_progress', 'Reconciliation must not bypass a rejected review gate');
+    }
+
+    const slowTask = await (await request('/api/tasks', 'POST', {
+      title: 'CLI review verification in progress', project: 'slow-gate', status: 'todo'
+    })).json();
+    await request(`/api/tasks/${slowTask.id}`, 'PATCH', { status: 'in_progress' });
+    await waitFor(async () => {
+      const current = (await (await request('/api/tasks')).json()).find(t => t.id === slowTask.id);
+      return String(current.liveStatus?.currentAction || '').includes('正在驗證:');
+    }, 'verification process starts');
+    await request('/api/inspect');
+    await sleep(150);
+    assert.equal(readStoredTask(slowTask.id).status, 'in_progress');
+    await waitFor(() => readStoredTask(slowTask.id).status === 'review', 'slow verification completes');
+    assert(readStoredTask(slowTask.id).modifiedFiles.includes('verifier-output.txt'), 'Diff must include verifier changes');
+
+    const cancelledTask = await (await request('/api/tasks', 'POST', {
+      title: 'CLI review verification cancelled', project: 'slow-gate', status: 'todo'
+    })).json();
+    await request(`/api/tasks/${cancelledTask.id}`, 'PATCH', { status: 'in_progress' });
+    await waitFor(async () => {
+      const current = (await (await request('/api/tasks')).json()).find(t => t.id === cancelledTask.id);
+      return String(current.liveStatus?.currentAction || '').includes('正在驗證:');
+    }, 'cancelled verification starts');
+    await request(`/api/tasks/${cancelledTask.id}`, 'PATCH', { status: 'todo' });
+    await sleep(1300);
+    assert.equal(readStoredTask(cancelledTask.id).status, 'todo', 'Verification must not overwrite a newer task status');
 
     // Task 1.1 & 1.3: 測試 PUT /api/tasks/:id 之二元審查門禁與 task-events.jsonl
     const gateTaskRes = await request('/api/tasks', 'POST', {
@@ -578,6 +717,7 @@ async function main() {
     }
     console.log('  ✅ TD-S3 Handoff 顯性揭露與 2 輪退回自動熔斷 needs_human 驗證通過');
   } finally {
+    if (eventRequest) eventRequest.destroy();
     server.kill('SIGTERM');
     await serverClosed;
     fs.rmSync(temp, { recursive: true, force: true });

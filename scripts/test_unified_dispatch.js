@@ -160,6 +160,8 @@ async function runIntegrationTests() {
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: projectDir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: projectDir, stdio: 'ignore' });
   fs.writeFileSync(path.join(projectDir, 'README.md'), 'init\n');
+  fs.mkdirSync(path.join(projectDir, 'scripts'));
+  fs.writeFileSync(path.join(projectDir, 'scripts', 'harness_check.sh'), 'echo independent-validation-passed\n');
   execFileSync('git', ['add', '.'], { cwd: projectDir, stdio: 'ignore' });
   execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: projectDir, stdio: 'ignore' });
 

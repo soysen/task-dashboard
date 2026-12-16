@@ -139,6 +139,43 @@ function actualFunction(name) {
   throw new Error(`Missing actual function ${name}`);
 }
 
+{
+  const container = { children: [], append(child) { this.children.push(child); } };
+  const opened = [];
+  function element() {
+    return {
+      children: [],
+      handlers: {},
+      append(...children) { this.children.push(...children); },
+      addEventListener(name, handler) { this.handlers[name] = handler; },
+      remove() { container.children.splice(container.children.indexOf(this), 1); }
+    };
+  }
+  const context = vm.createContext({
+    document: {
+      getElementById: () => container,
+      createElement: element
+    },
+    openModalForEdit: id => opened.push(id)
+  });
+  vm.runInContext(actualFunction('showTaskErrorNotification'), context);
+  context.showTaskErrorNotification({ taskId: 'TASK-1', outcome: 'review_gate_rejected', error: '<門禁原因>' });
+  context.showTaskErrorNotification({ taskId: 'TASK-2', outcome: 'retrying', retryCount: 1, maxRetries: 2, error: '逾時' });
+  context.showTaskErrorNotification({ taskId: 'TASK-3', outcome: 'stopped', error: '失敗' });
+  context.showTaskErrorNotification({ taskId: 'TASK-4', error: '' });
+  assert(container.children[0].children[0].textContent.includes('Review 門禁攔截'));
+  assert(!container.children[0].children[0].textContent.includes('重試'));
+  assert.equal(container.children[0].children[1].textContent, '<門禁原因>');
+  assert(container.children[1].children[0].textContent.includes('重試 (1/2)'));
+  assert(container.children[2].children[0].textContent.includes('停止自動重試'));
+  assert(container.children[3].children[0].textContent.includes('執行發生異常'));
+  assert(container.children[3].children[1].textContent.includes('未提供錯誤原因'));
+  container.children[0].children[2].children[0].handlers.click();
+  assert.deepStrictEqual(opened, ['TASK-1']);
+  container.children[1].children[2].children[1].handlers.click();
+  assert.equal(container.children.length, 3, '關閉一則提醒不能移除其他提醒');
+}
+
 const projectElements = {
   formProject: { value: 'task-dashboard' },
   formProjectInput: { value: '' },

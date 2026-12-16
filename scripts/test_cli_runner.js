@@ -105,7 +105,9 @@ async function runIntegrationTest() {
   execFileSync('git', ['-C', project, 'config', 'user.email', 'test@example.com']);
   execFileSync('git', ['-C', project, 'config', 'user.name', 'Test User']);
   fs.writeFileSync(path.join(project, 'README.md'), '# copilot cli test\n');
-  execFileSync('git', ['-C', project, 'add', 'README.md']);
+  fs.mkdirSync(path.join(project, 'scripts'));
+  fs.writeFileSync(path.join(project, 'scripts', 'harness_check.sh'), 'echo independent-validation-passed\n');
+  execFileSync('git', ['-C', project, 'add', 'README.md', 'scripts/harness_check.sh']);
   execFileSync('git', ['-C', project, 'commit', '-q', '-m', 'chore: init']);
 
   const copilotStub = path.join(binDir, 'copilot');
@@ -233,12 +235,13 @@ if (copilotMode === 'no-evidence') {
     assert(unconfirmedPrompt.includes('嚴禁將 status 推進至 review'), '待確認階段 Prompt 必須明確禁止推進至 review');
     assert(unconfirmedPrompt.includes('pendingQuestions') && unconfirmedPrompt.includes('grill-me'), '待確認(grill-me)階段 Prompt 必須包含澄清提問指引');
 
-    // 驗證 Slice 2: CLI 修改檔案但未通過 GATE-001 驗證證據檢核時，不得盲目推進至 review
+    // CLI 摘要缺少證據且獨立驗證失敗時，不得推進至 review。
     const noEvidenceStub = path.join(binDir, 'copilot-no-evidence');
     fs.writeFileSync(noEvidenceStub, `#!${process.execPath}
 const fs = require('node:fs');
 const path = require('node:path');
 fs.writeFileSync(path.join(process.cwd(), 'unverified-change.txt'), 'unverified edit\\n');
+fs.writeFileSync(path.join(process.cwd(), 'scripts', 'harness_check.sh'), 'echo independent-validation-failed; exit 4\\n');
 process.stdout.write('Modified file directly without running tests.\\n');
 `, { mode: 0o755 });
     const settingsUpdateRes = await fetch(base + '/api/settings', {
@@ -268,7 +271,8 @@ process.stdout.write('Modified file directly without running tests.\\n');
     }, 'GATE-001 review gate rejection for unverified CLI run');
 
     const unverifiedAfter = JSON.parse(fs.readFileSync(path.join(dataDir, 'tasks.json'), 'utf8')).find(x => x.id === unverifiedTask.id);
-    assert.equal(unverifiedAfter.status, 'in_progress', '缺少驗證證據之 CLI 修改不得推進至 review');
+    assert.equal(unverifiedAfter.status, 'in_progress', '獨立驗證失敗之 CLI 修改不得推進至 review');
+    assert(unverifiedAfter.executionLog.includes('independent-validation-failed'));
     assert(Array.isArray(unverifiedAfter.modifiedFiles) && unverifiedAfter.modifiedFiles.includes('unverified-change.txt'), '遭攔截時仍須保留 modifiedFiles 供檢視');
     const eventsLog = fs.readFileSync(path.join(dataDir, 'task-events.jsonl'), 'utf8');
     assert(eventsLog.includes('review_gate_rejected') && eventsLog.includes(unverifiedTask.id), '必須記錄 GATE-001 review_gate_rejected 事件');
