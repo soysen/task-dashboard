@@ -39,6 +39,7 @@ const {
   syncProjectWorklogForRedo,
   syncProjectWorklogOnReview,
   syncProjectWorklogOnDone,
+  syncProjectWorklogOnArchiveOrReset,
   markTaskSlicesComplete,
   setReadTasksProvider
 } = require("./worklogParser");
@@ -2433,6 +2434,9 @@ function runNativeFolderPicker(promptText, callback) {
         if (updatedTaskIds.length > 0) {
           writeTasks(freshTasks);
           for (const t of updatedTasks) {
+            if (t.status === 'archived') {
+              syncProjectWorklogOnArchiveOrReset(repoPath, t, { completed: true });
+            }
             broadcastSse('task-update', { taskId: t.id, status: t.status, gitLanding: t.gitLanding });
           }
         }
@@ -2620,6 +2624,9 @@ function runNativeFolderPicker(promptText, callback) {
           if (updatedTaskIds.length > 0) {
             writeTasks(freshTasks);
             for (const t of updatedTasks) {
+              if (t.status === 'archived') {
+                syncProjectWorklogOnArchiveOrReset(repoPath, t, { completed: true });
+              }
               broadcastSse('task-update', { taskId: t.id, status: t.status, gitLanding: t.gitLanding, prUrl: t.prUrl });
             }
           } else if (prUrlValue) {
@@ -3756,6 +3763,8 @@ function runNativeFolderPicker(promptText, callback) {
             syncProjectWorklogOnReview(projPath, activeTaskState);
           } else if (activeTaskState.status === 'done' && prevStatus !== 'done') {
             syncProjectWorklogOnDone(projPath, activeTaskState);
+          } else if (activeTaskState.status === 'archived' && prevStatus !== 'archived') {
+            syncProjectWorklogOnArchiveOrReset(projPath, activeTaskState, { completed: prevStatus === 'done' || prevStatus === 'review' });
           }
           const sliceInfo = scanProjectWorklogAndPlan(projPath, taskId);
 
@@ -3992,6 +4001,7 @@ function runNativeFolderPicker(promptText, callback) {
             pushedRemote: false,
             prUrl: ''
           };
+          syncProjectWorklogOnArchiveOrReset(projPath, t, { completed: true });
           archivedIds.push(t.id);
         }
       });
@@ -4191,6 +4201,11 @@ function runNativeFolderPicker(promptText, callback) {
             if (prUrl) t.prUrl = prUrl;
           }
           if (t.id === taskId) primaryGitLanding = landingObj;
+          if (targetStatus === 'archived') {
+            syncProjectWorklogOnArchiveOrReset(projPath, t, { completed: true });
+          } else if (targetStatus === 'done') {
+            syncProjectWorklogOnDone(projPath, t);
+          }
           landedTaskIds.push(t.id);
         } else if (sameProject && t.queueState && t.queueState.blockedByTaskId === taskId) {
           t.queueState = null;
@@ -4345,6 +4360,7 @@ function runNativeFolderPicker(promptText, callback) {
             freshTasks[freshIdx].worktreePath = null;
             freshTasks[freshIdx].updatedAt = nowIso;
             writeTasks(freshTasks);
+            syncProjectWorklogOnArchiveOrReset(projPath, freshTasks[freshIdx], { completed: true });
           }
           gitProjectsStatusCache = { timestamp: 0, data: null };
           appendTaskEvent({
@@ -5095,6 +5111,7 @@ function runNativeFolderPicker(promptText, callback) {
         if (!tasks[index].tags.includes('abandoned')) tasks[index].tags.push('abandoned');
 
         writeTasks(tasks);
+        syncProjectWorklogOnArchiveOrReset(projPath, tasks[index], { completed: false });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           success: true,
@@ -5146,19 +5163,22 @@ function runNativeFolderPicker(promptText, callback) {
         }
 
         let discardOutput = '';
-        if (shouldDiscard && targetTask) {
+        let deleteProjPath = '';
+        if (targetTask) {
           const projects = readProjects();
           const proj = projects.find(p => p.id === targetTask.project || p.name === targetTask.project);
-          let projPath = (proj && proj.path) || targetTask.projectPath || path.join(PROJECTS_ROOT, targetTask.project || '');
-          if (typeof projPath === 'string' && projPath.startsWith('~')) {
-            projPath = path.join(os.homedir(), projPath.slice(1));
+          deleteProjPath = (proj && proj.path) || targetTask.projectPath || path.join(PROJECTS_ROOT, targetTask.project || '');
+          if (typeof deleteProjPath === 'string' && deleteProjPath.startsWith('~')) {
+            deleteProjPath = path.join(os.homedir(), deleteProjPath.slice(1));
           }
-          projPath = path.resolve(projPath);
-          if (targetTask.worktreePath || (projPath && fs.existsSync(`${projPath.replace(/\/+$/, '')}.worktrees/${taskId}`))) {
-            removeTaskWorktree(projPath, taskId);
+          deleteProjPath = path.resolve(deleteProjPath);
+        }
+        if (shouldDiscard && targetTask) {
+          if (targetTask.worktreePath || (deleteProjPath && fs.existsSync(`${deleteProjPath.replace(/\/+$/, '')}.worktrees/${taskId}`))) {
+            removeTaskWorktree(deleteProjPath, taskId);
             discardOutput = 'Worktree 隔離工作區與分支已成功清理移除';
           } else {
-            discardOutput = discardGitChanges(projPath);
+            discardOutput = discardGitChanges(deleteProjPath);
           }
         }
 
@@ -5168,6 +5188,10 @@ function runNativeFolderPicker(promptText, callback) {
         } else {
           const filtered = tasks.filter(t => t.id !== taskId);
           writeTasks(filtered);
+        }
+
+        if (deleteProjPath && targetTask && !inArchived) {
+          syncProjectWorklogOnArchiveOrReset(deleteProjPath, targetTask, { completed: false });
         }
 
         if (targetTask.diffPath) {
@@ -5250,5 +5274,6 @@ module.exports = {
   syncProjectWorklogForActiveTask,
   syncProjectWorklogForRedo,
   syncProjectWorklogOnReview,
-  syncProjectWorklogOnDone
+  syncProjectWorklogOnDone,
+  syncProjectWorklogOnArchiveOrReset
 };

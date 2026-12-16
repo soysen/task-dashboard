@@ -5,6 +5,23 @@
 
 const fs = require("fs");
 const path = require("path");
+const { execFileSync } = require("child_process");
+
+function resolveActiveGitBranch(projPath, task) {
+  const explicit = String((task && (task.branchName || task.branch)) || '').trim();
+  if (explicit && explicit !== 'HEAD') return explicit;
+  if (!projPath || !fs.existsSync(path.join(projPath, '.git'))) return '';
+  try {
+    const out = execFileSync('git', ['-C', projPath, 'rev-parse', '--abbrev-ref', 'HEAD'], {
+      encoding: 'utf8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'ignore']
+    }).trim();
+    return out && out !== 'HEAD' ? out : '';
+  } catch (e) {
+    return '';
+  }
+}
 
 let _readTasksProvider = null;
 function setReadTasksProvider(fn) {
@@ -932,6 +949,8 @@ function syncProjectWorklogForActiveTask(projPath, task) {
 
   const evidenceText = isRedo ? '待退回重做驗證' : '進行中';
   const routeText = resolveTaskSkillRoute(task, projPath, 'none');
+  const activeBranch = resolveActiveGitBranch(projPath, task);
+  const branchLine = activeBranch ? `- Branch: ${activeBranch}\n` : '';
 
   let hasUpdated = false;
 
@@ -947,6 +966,7 @@ function syncProjectWorklogForActiveTask(projPath, task) {
             `- ID: ${task.id}\n` +
             `- Title: ${task.title}\n` +
             `- Status: ${activeStatusLabel}\n` +
+            branchLine +
             `- Last updated: ${todayStr}\n` +
             `- Goal: ${goalText}\n` +
             `- Route: ${routeText}\n` +
@@ -979,6 +999,7 @@ function syncProjectWorklogForActiveTask(projPath, task) {
           `- ID: ${task.id}\n` +
           `- Title: ${task.title}\n` +
           `- Status: ${activeStatusLabel}\n` +
+          branchLine +
           `- Last updated: ${todayStr}\n` +
           `- Goal: ${goalText}\n` +
           `- Route: ${routeText}\n` +
@@ -1011,9 +1032,10 @@ function syncProjectWorklogForActiveTask(projPath, task) {
       const planFiles = fs.readdirSync(planDir)
         .filter(f => (f.endsWith('-build-plan.md') || f === 'build-plan.md') && f !== 'README.md');
 
+      let targetPlanFile = null;
       if (planFiles.length > 0) {
         const cleanId = (task.id || '').toLowerCase().replace(/^task-/, '');
-        let targetPlanFile = planFiles.find(f => f.toLowerCase().includes(cleanId));
+        targetPlanFile = planFiles.find(f => f.toLowerCase().includes(cleanId));
         if (!targetPlanFile) {
           // 檢查內容是否明確綁定此 taskId（例如包含 [TASK-xxx] 或 目前任務 ID: TASK-xxx）
           for (const f of planFiles) {
@@ -1026,92 +1048,92 @@ function syncProjectWorklogForActiveTask(projPath, task) {
             } catch (e) {}
           }
         }
+      }
 
-        // 關鍵防護：若沒有專屬於此任務的 Plan，嚴禁 fallback 覆寫其他既有 Plan！
-        if (targetPlanFile) {
-          const targetPlanPath = path.join(planDir, targetPlanFile);
-          let planContent = fs.readFileSync(targetPlanPath, 'utf8');
+      // 關鍵防護：若沒有專屬於此任務的 Plan，嚴禁 fallback 覆寫其他既有 Plan！
+      if (targetPlanFile) {
+        const targetPlanPath = path.join(planDir, targetPlanFile);
+        let planContent = fs.readFileSync(targetPlanPath, 'utf8');
 
-          // 若 Plan 已標記為 done，視為已結案歷史文件，不再自動追加切片
-          const isPlanDone = /^- Status:\s*done/mi.test(planContent);
-          if (!isPlanDone) {
-            if (/^- Status:.*$/m.test(planContent)) {
-              planContent = planContent.replace(/^- Status:.*$/m, `- Status: ${activeStatusLabel}`);
-            }
-
-            planContent = planContent.replace(/(## 任務卡[\s\S]*?)(## |$)/, (match, cardSection, nextHeading) => {
-              let updatedCard = cardSection;
-              if (/- 目前任務 ID:.*$/m.test(updatedCard)) {
-                updatedCard = updatedCard.replace(/- 目前任務 ID:.*$/m, `- 目前任務 ID: ${task.id}`);
-              } else {
-                updatedCard = updatedCard.replace(/(## 任務卡[^\n]*\n)/, `$1\n- 目前任務 ID: ${task.id}\n`);
-              }
-              if (/- 目標:.*$/m.test(updatedCard)) {
-                updatedCard = updatedCard.replace(/- 目標:.*$/m, `- 目標: ${goalText}`);
-              }
-              return updatedCard + nextHeading;
-            });
-
-            const sliceMatch = planContent.match(/(## Slices[\s\S]*?)(## |$)/);
-            if (sliceMatch) {
-              const slicesSection = sliceMatch[1];
-              const hasTaskSlice = planContent.includes('## Handoff Contract') || slicesSection.includes(`[${task.id}]`) || (isRedo && slicesSection.includes(feedbackText));
-              if (!hasTaskSlice) {
-                const lines = slicesSection.split('\n');
-                const sliceLines = lines.filter(l => l.trim().match(/^-\s*\[([ xX\-~])\]\s*(.*)$/));
-                const nextNum = sliceLines.length + 1;
-                const newSliceLine = `- [-] Slice ${nextNum}: [${task.id}] ${goalText}`;
-                const trimmedSlices = slicesSection.trimEnd();
-                const newSlicesSection = trimmedSlices + '\n' + newSliceLine + '\n\n';
-                planContent = planContent.replace(sliceMatch[0], newSlicesSection + sliceMatch[2]);
-              }
-            }
-
-            fs.writeFileSync(targetPlanPath, planContent, 'utf8');
-            hasUpdated = true;
+        // 若 Plan 已標記為 done，視為已結案歷史文件，不再自動追加切片
+        const isPlanDone = /^- Status:\s*done/mi.test(planContent);
+        if (!isPlanDone) {
+          if (/^- Status:.*$/m.test(planContent)) {
+            planContent = planContent.replace(/^- Status:.*$/m, `- Status: ${activeStatusLabel}`);
           }
-        } else if (task.executionPlan && task.executionPlan.trim()) {
-          // 當前專案尚無此任務的 build plan，但任務在確認階段已具備完整 executionPlan：
-          // 自動為任務在 .github/harness/plan/ 建立專屬 build plan，將 executionPlan 萃取為 Slices
-          const cleanTaskId = task.id.toLowerCase();
-          const newPlanFileName = `${cleanTaskId}-build-plan.md`;
-          const newPlanFilePath = path.join(planDir, newPlanFileName);
 
-          const planLines = task.executionPlan.split('\n').map(l => l.trim()).filter(Boolean);
-          const extractedSlices = [];
-          for (const line of planLines) {
-            const m = line.match(/^[-*•]?\s*(?:(?:Slice|切片)\s*\d+[:：]|(?:\d+[\.、]))\s*(.*)$/i) || line.match(/^[-*•]\s*【(.*?)】\s*(.*)$/);
-            if (m) {
-              const sliceTitle = (m[1] && m[2]) ? `【${m[1]}】${m[2]}` : (m[1] || line);
-              extractedSlices.push(sliceTitle);
+          planContent = planContent.replace(/(## 任務卡[\s\S]*?)(## |$)/, (match, cardSection, nextHeading) => {
+            let updatedCard = cardSection;
+            if (/- 目前任務 ID:.*$/m.test(updatedCard)) {
+              updatedCard = updatedCard.replace(/- 目前任務 ID:.*$/m, `- 目前任務 ID: ${task.id}`);
+            } else {
+              updatedCard = updatedCard.replace(/(## 任務卡[^\n]*\n)/, `$1\n- 目前任務 ID: ${task.id}\n`);
+            }
+            if (/- 目標:.*$/m.test(updatedCard)) {
+              updatedCard = updatedCard.replace(/- 目標:.*$/m, `- 目標: ${goalText}`);
+            }
+            return updatedCard + nextHeading;
+          });
+
+          const sliceMatch = planContent.match(/(## Slices[\s\S]*?)(## |$)/);
+          if (sliceMatch) {
+            const slicesSection = sliceMatch[1];
+            const hasTaskSlice = planContent.includes('## Handoff Contract') || slicesSection.includes(`[${task.id}]`) || (isRedo && slicesSection.includes(feedbackText));
+            if (!hasTaskSlice) {
+              const lines = slicesSection.split('\n');
+              const sliceLines = lines.filter(l => l.trim().match(/^-\s*\[([ xX\-~])\]\s*(.*)$/));
+              const nextNum = sliceLines.length + 1;
+              const newSliceLine = `- [-] Slice ${nextNum}: [${task.id}] ${goalText}`;
+              const trimmedSlices = slicesSection.trimEnd();
+              const newSlicesSection = trimmedSlices + '\n' + newSliceLine + '\n\n';
+              planContent = planContent.replace(sliceMatch[0], newSlicesSection + sliceMatch[2]);
             }
           }
 
-          let slicesMd = '';
-          if (extractedSlices.length > 0) {
-            slicesMd = extractedSlices.map((s, idx) => `- [${idx === 0 ? '-' : ' '}] Slice ${idx + 1}: ${s}`).join('\n');
-          } else {
-            slicesMd = `- [-] Slice 1: [${task.id}] ${goalText}`;
-          }
-
-          const newPlanContent = `# Build Plan: [${task.id}] ${task.title}\n\n` +
-            `- Status: ${activeStatusLabel}\n` +
-            `- Skill Route: ${routeText}\n` +
-            `- Feature Name: ${task.title}\n\n` +
-            `## 任務卡 (Task Card)\n\n` +
-            `- 目前任務 ID: ${task.id}\n` +
-            `- 目標: ${goalText}\n` +
-            `- 路由: ${routeText}\n` +
-            `- 範圍 (In/Out): In: 依執行計劃實作 / Out: 跨專案副作用\n` +
-            `- 驗收標準: 執行計劃步驟實作與驗證完成\n` +
-            `- 驗證證據: 測試通過\n` +
-            `- 阻塞/恢復入口: .github/worklog/agent-status.md\n\n` +
-            `## Slices\n` +
-            `${slicesMd}\n`;
-
-          fs.writeFileSync(newPlanFilePath, newPlanContent, 'utf8');
+          fs.writeFileSync(targetPlanPath, planContent, 'utf8');
           hasUpdated = true;
         }
+      } else if (task.executionPlan && task.executionPlan.trim()) {
+        // 當前專案尚無此任務的 build plan，但任務在確認階段已具備完整 executionPlan：
+        // 自動為任務在 .github/harness/plan/ 建立專屬 build plan，將 executionPlan 萃取為 Slices
+        const cleanTaskId = task.id.toLowerCase();
+        const newPlanFileName = `${cleanTaskId}-build-plan.md`;
+        const newPlanFilePath = path.join(planDir, newPlanFileName);
+
+        const planLines = task.executionPlan.split('\n').map(l => l.trim()).filter(Boolean);
+        const extractedSlices = [];
+        for (const line of planLines) {
+          const m = line.match(/^[-*•]?\s*(?:(?:Slice|切片)\s*\d+[:：]|(?:\d+[\.、]))\s*(.*)$/i) || line.match(/^[-*•]\s*【(.*?)】\s*(.*)$/);
+          if (m) {
+            const sliceTitle = (m[1] && m[2]) ? `【${m[1]}】${m[2]}` : (m[1] || line);
+            extractedSlices.push(sliceTitle);
+          }
+        }
+
+        let slicesMd = '';
+        if (extractedSlices.length > 0) {
+          slicesMd = extractedSlices.map((s, idx) => `- [${idx === 0 ? '-' : ' '}] Slice ${idx + 1}: ${s}`).join('\n');
+        } else {
+          slicesMd = `- [-] Slice 1: [${task.id}] ${goalText}`;
+        }
+
+        const newPlanContent = `# Build Plan: [${task.id}] ${task.title}\n\n` +
+          `- Status: ${activeStatusLabel}\n` +
+          `- Skill Route: ${routeText}\n` +
+          `- Feature Name: ${task.title}\n\n` +
+          `## 任務卡 (Task Card)\n\n` +
+          `- 目前任務 ID: ${task.id}\n` +
+          `- 目標: ${goalText}\n` +
+          `- 路由: ${routeText}\n` +
+          `- 範圍 (In/Out): In: 依執行計劃實作 / Out: 跨專案副作用\n` +
+          `- 驗收標準: 執行計劃步驟實作與驗證完成\n` +
+          `- 驗證證據: 測試通過\n` +
+          `- 阻塞/恢復入口: .github/worklog/agent-status.md\n\n` +
+          `## Slices\n` +
+          `${slicesMd}\n`;
+
+        fs.writeFileSync(newPlanFilePath, newPlanContent, 'utf8');
+        hasUpdated = true;
       }
     } catch (e) {
       console.error('Error updating build plan for active task:', e);
@@ -1315,6 +1337,89 @@ function syncProjectWorklogOnDone(projPath, task) {
   return true;
 }
 
+// 當任務封存 (archived)、放棄 (abandon) 或刪除 (delete) 時，重設吻合本任務的 agent-status.md 為待命狀態
+function syncProjectWorklogOnArchiveOrReset(projPath, task, options = {}) {
+  if (!projPath || !fs.existsSync(projPath) || !task || !task.id) return false;
+  const completed = Boolean(options.completed);
+  const todayStr = new Date().toISOString().split('T')[0];
+
+  if (completed) {
+    markTaskSlicesComplete(projPath, task.id, 'done');
+  }
+
+  const statusPath = path.join(projPath, '.github', 'worklog', 'agent-status.md');
+  if (!fs.existsSync(statusPath)) return false;
+
+  try {
+    let content = fs.readFileSync(statusPath, 'utf8');
+    const hasActiveHeader = content.includes('## Active Task');
+    const targetSection = hasActiveHeader
+      ? ((content.match(/(## Active Task[\s\S]*?)(?=## |$)/) || [])[1] || '')
+      : content;
+    const idMatch = targetSection.match(/- ID:\s*([^\n]+)/i);
+    const currentId = idMatch ? idMatch[1].trim() : '';
+    if (!currentId || currentId.toLowerCase() !== String(task.id).trim().toLowerCase()) {
+      return false;
+    }
+
+    if (completed && content.includes('## Last Completed Task')) {
+      const evidenceStr = extractObjectiveEvidence(task);
+      content = content.replace(/(## Last Completed Task[\s\S]*?)(## |$)/, (match, compSection, nextHeading) => {
+        const updated = `## Last Completed Task\n\n` +
+          `- ID: ${task.id}\n` +
+          `- Title: ${task.title || ''}\n` +
+          `- Status: 已完成\n` +
+          `- Evidence: ${evidenceStr}\n` +
+          `- Last updated: ${todayStr}\n\n`;
+        return updated + nextHeading;
+      });
+    }
+
+    if (hasActiveHeader) {
+      content = content.replace(/(## Active Task[\s\S]*?)(## |$)/, (match, activeSection, nextHeading) => {
+        const updated = `## Active Task\n\n` +
+          `- ID: none\n` +
+          `- Title: none\n` +
+          `- Status: idle\n` +
+          `- Last updated: ${todayStr}\n` +
+          `- Goal: none\n` +
+          `- Route: none\n` +
+          `- Scope: none\n` +
+          `- Out of scope: 跨專案副作用\n\n`;
+        return updated + nextHeading;
+      });
+      if (content.includes('## Execution Tracking')) {
+        content = content.replace(/(## Execution Tracking[\s\S]*?)(## |$)/, (match, execSection, nextHeading) => {
+          const updated = `## Execution Tracking\n\n` +
+            `- CurrentStep: 待命\n` +
+            `- Evidence: 無\n` +
+            `- NextStep: 等待新任務\n\n`;
+          return updated + nextHeading;
+        });
+      }
+    } else {
+      content = content.replace(/^- ID:.*$/m, '- ID: none');
+      if (/^- Status:.*$/m.test(content)) {
+        content = content.replace(/^- Status:.*$/m, '- Status: idle');
+      }
+      if (/^- (?:Last updated|LastUpdated):.*$/mi.test(content)) {
+        content = content.replace(/^- (?:Last updated|LastUpdated):.*$/mi, `- Last updated: ${todayStr}`);
+      }
+      if (/^- CurrentStep:.*$/m.test(content)) {
+        content = content.replace(/^- CurrentStep:.*$/m, '- CurrentStep: 待命');
+      }
+      if (/^- Evidence:.*$/m.test(content)) {
+        content = content.replace(/^- Evidence:.*$/m, '- Evidence: 無');
+      }
+    }
+
+    fs.writeFileSync(statusPath, content, 'utf8');
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 
 module.exports = {
   resolveWorklogStatusLabel,
@@ -1326,6 +1431,7 @@ module.exports = {
   syncProjectWorklogForRedo,
   syncProjectWorklogOnReview,
   syncProjectWorklogOnDone,
+  syncProjectWorklogOnArchiveOrReset,
   markTaskSlicesComplete,
   setReadTasksProvider
 };

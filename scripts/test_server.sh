@@ -641,6 +641,36 @@ const doneContent = fs.readFileSync(path.join(worklogDirReviewNoH2, "agent-statu
 assert(doneContent.includes("- Status: 已完成"), "無 ## Active Task 結構下 done 同步必須正確更新 - Status: 已完成");
 assert(doneContent.includes("- Evidence: npm test exit code: 0"), "done 同步必須自動補全客觀 Evidence 以通過 slice-judge / pre-commit 門禁");
 
+// 驗證空 plan 目錄 (僅 README.md) + executionPlan 自動建立 build-plan 與 archive 重設不誤清他人任務
+const { syncProjectWorklogOnArchiveOrReset } = require("./src/server/server.js");
+const tempProjEmptyPlan = fs.mkdtempSync(path.join(os.tmpdir(), "task-dashboard-empty-plan-"));
+fs.mkdirSync(path.join(tempProjEmptyPlan, ".github", "worklog"), { recursive: true });
+fs.mkdirSync(path.join(tempProjEmptyPlan, ".github", "harness", "plan"), { recursive: true });
+fs.writeFileSync(path.join(tempProjEmptyPlan, ".github", "worklog", "agent-status.md"), "# Agent Status\n\n## Active Task\n\n- ID: none\n- Status: idle\n", "utf8");
+fs.writeFileSync(path.join(tempProjEmptyPlan, ".github", "harness", "plan", "README.md"), "# Plans\n", "utf8");
+
+syncProjectWorklogForActiveTask(tempProjEmptyPlan, {
+  id: "TASK-EMPTY-PLAN",
+  title: "空目錄自動生成 Plan",
+  branch: "feature/empty-plan",
+  executionPlan: "1. Slice 1: 建立骨架\n2. Slice 2: 驗證完成"
+});
+const generatedEmptyPlanPath = path.join(tempProjEmptyPlan, ".github", "harness", "plan", "task-empty-plan-build-plan.md");
+assert(fs.existsSync(generatedEmptyPlanPath), "plan 目錄僅有 README.md 時亦須自動建立 <task-id>-build-plan.md");
+const activeStatusAfterStart = fs.readFileSync(path.join(tempProjEmptyPlan, ".github", "worklog", "agent-status.md"), "utf8");
+assert(activeStatusAfterStart.includes("- Branch: feature/empty-plan"), "agent-status.md 應寫入活躍任務之 - Branch 欄位");
+
+const wrongReset = syncProjectWorklogOnArchiveOrReset(tempProjEmptyPlan, { id: "TASK-OTHER", title: "其他任務" }, { completed: true });
+assert.strictEqual(wrongReset, false, "agent-status.md 為其他任務 ID 時嚴禁誤清");
+assert(fs.readFileSync(path.join(tempProjEmptyPlan, ".github", "worklog", "agent-status.md"), "utf8").includes("- ID: TASK-EMPTY-PLAN"));
+
+const okReset = syncProjectWorklogOnArchiveOrReset(tempProjEmptyPlan, { id: "TASK-EMPTY-PLAN", title: "空目錄自動生成 Plan" }, { completed: true });
+assert.strictEqual(okReset, true, "封存吻合任務應重設 agent-status.md 回待命");
+const resetStatus = fs.readFileSync(path.join(tempProjEmptyPlan, ".github", "worklog", "agent-status.md"), "utf8");
+assert(resetStatus.includes("- ID: none") && resetStatus.includes("- Status: idle"), "封存後 agent-status.md 應回歸 idle");
+assert(fs.readFileSync(generatedEmptyPlanPath, "utf8").includes("- Status: done"), "完成封存時 build-plan 應同步標記為 done");
+
+fs.rmSync(tempProjEmptyPlan, { recursive: true, force: true });
 fs.rmSync(tempProjNoH2, { recursive: true, force: true });
 fs.rmSync(tempProjReviewNoH2, { recursive: true, force: true });
 
