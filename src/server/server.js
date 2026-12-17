@@ -64,6 +64,7 @@ const {
   mergeTaskWorktree,
   checkTaskBaseDrift,
   mergeFeatureBranch,
+  buildNonInteractiveGitEnv,
   getRealDirtyFiles,
   isWorktreeUntouched,
   openRepoInExternalEditor
@@ -281,7 +282,14 @@ const {
   initProjectHarness,
   scanLocalProjects
 } = require('./services/harnessService');
-const { resolvePromptRoot, readPromptDoc, scanPromptGithubInfo, hasPreCommitHook } = require('./services/promptWorkspace');
+const {
+  resolvePromptRoot,
+  readPromptDoc,
+  scanPromptGithubInfo,
+  hasPreCommitHook,
+  unstageTransientHarnessFiles,
+  commitWithHookRetry
+} = require('./services/promptWorkspace');
 const {
   readSettings,
   writeSettings,
@@ -440,6 +448,18 @@ function cleanAnsi(str) {
 
 
 const activeCliProcesses = new Map();
+
+function cancelActiveCliProcess(taskId) {
+  const procInfo = activeCliProcesses.get(taskId);
+  if (!procInfo) return false;
+  activeCliProcesses.delete(taskId);
+  if (procInfo.child) {
+    try {
+      killProcessTree(procInfo.child, 'SIGTERM');
+    } catch (_) {}
+  }
+  return true;
+}
 
 // SSE (Server-Sent Events) 客戶端連線池與廣播
 const sseClients = new Set();
@@ -1207,7 +1227,8 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
         }
         const preCheckTasks = readTasks();
         const preCheckTask = preCheckTasks.find(t => t.id === taskId);
-        const shouldVerify = preCheckTask && preCheckTask.status === 'in_progress' &&
+        const claimedByNonCli = Boolean(preCheckTask && preCheckTask.claimedBy && !String(preCheckTask.claimedBy).startsWith('cli:'));
+        const shouldVerify = preCheckTask && preCheckTask.status === 'in_progress' && !claimedByNonCli &&
           !preCheckTask.requiresConfirmation && !isTaskAwaitingClarification(preCheckTask) &&
           !logWriteError && !logReadError && !isTimedOut && code === 0 &&
           !hasOutputErrors && !errorKeywords.test(runOutput);
@@ -1219,6 +1240,7 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
           const updatedTasks = readTasks();
           const curTask = updatedTasks.find(t => t.id === taskId);
           if (!curTask || curTask.status !== 'in_progress') return;
+          if (curTask.claimedBy && !String(curTask.claimedBy).startsWith('cli:')) return;
 
           curTask.assignee = 'CLI';
           curTask.updatedAt = new Date().toISOString();
@@ -1335,6 +1357,7 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
             };
             curTask._retryCount = 0;
             writeTasks(updatedTasks);
+            syncProjectWorklogOnReview(projPath, curTask);
             syncToMarkdown(updatedTasks);
             broadcastSse('task-complete', { taskId });
             console.log(' [CLI Agent 引擎] 任務 ' + taskId + ' 驗收通過，已依據 Diff 產出 Commit 訊息並推進至 Review！');
@@ -1351,6 +1374,7 @@ function executeTaskWithCliAgent(taskId, options = {}, callback = null) {
             curTask.diff = '';
             curTask._retryCount = 0;
             writeTasks(updatedTasks);
+            syncProjectWorklogOnReview(projPath, curTask);
             syncToMarkdown(updatedTasks);
             broadcastSse('task-complete', { taskId });
             console.log(' [CLI Agent 引擎] 任務 ' + taskId + ' 執行完畢 (無檔案變更)，已推進至 Review。');
@@ -1594,6 +1618,7 @@ function reconcileTasks() {
           target.executionLog = (target.executionLog || '') +
             '\n[' + new Date().toISOString() + '] 🔄 [Auto-Reconcile] 偵測到 CLI Agent 已完成執行，狀態對齊推進至 Review。\n----------------------------------------\n';
           writeTasks(freshTasks);
+          syncProjectWorklogOnReview(projPath, target);
           syncToMarkdown(freshTasks);
           console.log(' [Auto-Reconcile] 任務 ' + t.id + ' 狀態自動對齊推進至 Review！');
         } else {
@@ -1666,14 +1691,14 @@ function executeProjectCommit(projPath, task, customData = {}) {
     return { output: '專案非 Git 版本控制目錄，已記錄狀態並封存', isCommitted: true, hasError: false };
   }
 
-  // 建立包含完整 PATH 的 custom env
-  const commitEnv = {
-    ...buildCustomEnv(projPath),
-    TASK_ID: task.id || ''
-  };
+  // 建立包含完整 PATH 與非互動參數的環境，不綁定 TASK_ID 以確保 pre-commit 僅依實際 staged 內容驗收
+  const commitEnv = buildNonInteractiveGitEnv(buildCustomEnv(projPath));
+  delete commitEnv.TASK_ID;
   const getHeadCommit = () => {
     try {
-      return execSync('git rev-parse --verify HEAD', { cwd: projPath, encoding: 'utf8', timeout: 3000, env: commitEnv }).trim();
+      return execFileSync('git', ['-C', projPath, 'rev-parse', '--verify', 'HEAD'], {
+        encoding: 'utf8', timeout: 3000, env: commitEnv, stdio: ['ignore', 'pipe', 'pipe']
+      }).trim();
     } catch (e) {
       return '';
     }
@@ -1684,28 +1709,38 @@ function executeProjectCommit(projPath, task, customData = {}) {
     return !!currentHead && currentHead !== initialHead;
   };
 
-  // 1. Step 1: 環境確認 & Staging
-  try { execSync('git add -A', { cwd: projPath, timeout: 10000, env: commitEnv }); } catch (e) {}
+  // 1. Step 1: 環境確認 & Staging（並剔除未追蹤的執行期 worklog / build-plan）
+  try {
+    execFileSync('git', ['-C', projPath, 'add', '-A'], { timeout: 10000, env: commitEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {}
+  unstageTransientHarnessFiles(projPath, commitEnv);
 
-  let statusOutput = '';
-  try { statusOutput = execSync('git status --short', { cwd: projPath, encoding: 'utf8', timeout: 5000, env: commitEnv }).trim(); } catch (e) {}
-  
-  if (!statusOutput) {
+  let stagedFiles = [];
+  try {
+    const rawFiles = execFileSync('git', ['-C', projPath, 'diff', '--cached', '--name-only'], {
+      encoding: 'utf8', timeout: 5000, env: commitEnv, stdio: ['ignore', 'pipe', 'pipe']
+    }).trim();
+    stagedFiles = rawFiles.split('\n').filter(Boolean);
+  } catch (e) {}
+
+  if (stagedFiles.length === 0) {
     return { output: '無新異動需要 commit (Working tree clean)', isCommitted: true, hasError: false };
   }
 
   let diffStat = '';
-  try { diffStat = execSync('git diff --cached --stat', { cwd: projPath, encoding: 'utf8', timeout: 5000, env: commitEnv }).trim(); } catch (e) {}
-
-  let stagedFiles = [];
   try {
-    const rawFiles = execSync('git diff --cached --name-only', { cwd: projPath, encoding: 'utf8', timeout: 5000, env: commitEnv }).trim();
-    stagedFiles = rawFiles.split('\n').filter(Boolean);
+    diffStat = execFileSync('git', ['-C', projPath, 'diff', '--cached', '--stat'], {
+      encoding: 'utf8', timeout: 5000, env: commitEnv, stdio: ['ignore', 'pipe', 'pipe']
+    }).trim();
   } catch (e) {}
 
   // 2. 檢測 .github/ 內之 Commit Skill 並分析 Diff
   let cachedDiff = '';
-  try { cachedDiff = execSync('git diff --cached', { cwd: projPath, encoding: 'utf8', timeout: 5000, env: commitEnv }); } catch (e) {}
+  try {
+    cachedDiff = execFileSync('git', ['-C', projPath, 'diff', '--cached'], {
+      encoding: 'utf8', timeout: 5000, env: commitEnv, stdio: ['ignore', 'pipe', 'pipe']
+    });
+  } catch (e) {}
   const { message: autoMsg, body: autoBody, skillName } = formatCommitMessageFromSkill(projPath, task, cachedDiff || diffStat, stagedFiles);
 
   // 處理自訂標題與內文 (優先使用自訂值或 Agent 產出的 commitMessage.body 或 diff 產出的 autoBody，絕非直接帶入 task.description)
@@ -1718,13 +1753,8 @@ function executeProjectCommit(projPath, task, customData = {}) {
     subject = formatCommitMessage({ ...task, title: subject });
   }
 
-  let fullCommitMsg = subject;
-  if (bodyText) {
-    fullCommitMsg = `${subject}\n\n${bodyText}`;
-  }
-
-  const safeFullMsg = fullCommitMsg.replace(/"/g, '\\"');
-  commitEnv.COMMIT_MESSAGE = safeFullMsg;
+  const fullCommitMsg = bodyText ? `${subject}\n\n${bodyText}` : subject;
+  commitEnv.COMMIT_MESSAGE = fullCommitMsg;
 
   // A. 優先嘗試 package.json scripts.commit
   const pkgPath = path.join(projPath, 'package.json');
@@ -1733,10 +1763,11 @@ function executeProjectCommit(projPath, task, customData = {}) {
       const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
       if (pkg.scripts && pkg.scripts.commit) {
         try {
-          const out = execSync(`npm run commit -- "${safeFullMsg}"`, {
+          const out = execFileSync('npm', ['run', 'commit', '--', fullCommitMsg], {
             cwd: projPath,
             encoding: 'utf8',
-            timeout: 30000,
+            timeout: 60000,
+            stdio: ['ignore', 'pipe', 'pipe'],
             env: commitEnv
           }).trim();
           return { output: `[Commit Skill: npm run commit]\n${out}`, isCommitted: true, hasError: false };
@@ -1747,7 +1778,14 @@ function executeProjectCommit(projPath, task, customData = {}) {
           if (hasNewCommit()) {
             return { output: `[Commit Skill: npm run commit]\n${fullErr || npmOut || 'Commit 已建立'}`, isCommitted: true, hasError: false };
           }
-          return { output: fullErr || 'npm run commit 執行失敗', isCommitted: false, hasError: true };
+          const hookBlocked = hasPreCommitHook(projPath);
+          return {
+            output: fullErr || 'npm run commit 執行失敗',
+            isCommitted: false,
+            hasError: true,
+            hookBlocked,
+            status: hookBlocked ? 'pre_commit_failed' : 'commit_failed'
+          };
         }
       }
     } catch (e) {}
@@ -1757,10 +1795,11 @@ function executeProjectCommit(projPath, task, customData = {}) {
   const customScriptPath = path.join(projPath, 'scripts/commit.sh');
   if (fs.existsSync(customScriptPath)) {
     try {
-      const out = execSync(`bash "${customScriptPath}" "${safeFullMsg}"`, {
+      const out = execFileSync('bash', [customScriptPath, fullCommitMsg], {
         cwd: projPath,
         encoding: 'utf8',
-        timeout: 30000,
+        timeout: 60000,
+        stdio: ['ignore', 'pipe', 'pipe'],
         env: commitEnv
       }).trim();
       return { output: `[Commit Skill: scripts/commit.sh]\n${out}`, isCommitted: true, hasError: false };
@@ -1771,44 +1810,47 @@ function executeProjectCommit(projPath, task, customData = {}) {
       if (hasNewCommit()) {
         return { output: `[Commit Skill: scripts/commit.sh]\n${fullErr || 'Commit 已建立'}`, isCommitted: true, hasError: false };
       }
-      return { output: fullErr || 'scripts/commit.sh 執行失敗', isCommitted: false, hasError: true };
-    }
-  }
-
-  // C. 依據 .github 內 Commit Skill 規範執行多行提交
-  try {
-    let commitCmd = `git commit -m "${subject.replace(/"/g, '\\"')}"`;
-    if (bodyText) {
-      commitCmd += ` -m "${bodyText.replace(/"/g, '\\"')}"`;
-    }
-    const commitOutput = execSync(commitCmd, {
-      cwd: projPath,
-      encoding: 'utf8',
-      timeout: 30000,
-      env: commitEnv
-    }).trim();
-    let lastLog = '';
-    try { lastLog = execSync('git log --oneline -1', { cwd: projPath, encoding: 'utf8', timeout: 3000, env: commitEnv }).trim(); } catch (e) {}
-    
-    if (skillName) {
+      const hookBlocked = hasPreCommitHook(projPath);
       return {
-        output: `[Commit Skill: ${skillName}]\n✅ 依據專案 .github Skill 規範提交成功！\n- Commit: ${lastLog}\n- 格式: ${subject}\n\n${commitOutput}`,
-        isCommitted: true,
-        hasError: false
+        output: fullErr || 'scripts/commit.sh 執行失敗',
+        isCommitted: false,
+        hasError: true,
+        hookBlocked,
+        status: hookBlocked ? 'pre_commit_failed' : 'commit_failed'
       };
     }
-
-    return { output: commitOutput, isCommitted: true, hasError: false };
-  } catch (commitErr) {
-    const stdout = commitErr.stdout ? commitErr.stdout.toString().trim() : '';
-    const stderr = commitErr.stderr ? commitErr.stderr.toString().trim() : '';
-    const isCommitted = hasNewCommit();
-    if (isCommitted) {
-      return { output: stdout || 'Commit 成功', isCommitted: true, hasError: false };
-    }
-    const fullErr = [stderr, stdout, commitErr.message].filter(Boolean).join('\n\n');
-    return { output: fullErr || 'Git Commit 執行失敗', isCommitted: false, hasError: true };
   }
+
+  // C. 依據 .github 內 Commit Skill 規範執行參數化安全提交（含 pre-commit 隔離與自動重試）
+  const commitArgs = ['-m', subject];
+  if (bodyText) commitArgs.push('-m', bodyText);
+  const commitRes = commitWithHookRetry(projPath, projPath, commitArgs, commitEnv);
+  if (!commitRes.ok && !hasNewCommit()) {
+    return {
+      output: commitRes.output || 'Git Commit 執行失敗',
+      isCommitted: false,
+      hasError: true,
+      hookBlocked: Boolean(commitRes.hookBlocked),
+      status: commitRes.hookBlocked ? 'pre_commit_failed' : 'commit_failed'
+    };
+  }
+
+  let lastLog = '';
+  try {
+    lastLog = execFileSync('git', ['-C', projPath, 'log', '--oneline', '-1'], {
+      encoding: 'utf8', timeout: 3000, env: commitEnv, stdio: ['ignore', 'pipe', 'pipe']
+    }).trim();
+  } catch (e) {}
+
+  if (skillName) {
+    return {
+      output: `[Commit Skill: ${skillName}]\n✅ 依據專案 .github Skill 規範提交成功！\n- Commit: ${lastLog}\n- 格式: ${subject}`,
+      isCommitted: true,
+      hasError: false
+    };
+  }
+
+  return { output: lastLog ? `已建立 Commit: ${lastLog}` : 'Commit 成功', isCommitted: true, hasError: false };
 }
 
 const server = http.createServer((req, res) => {
@@ -3199,6 +3241,10 @@ function runNativeFolderPicker(promptText, callback) {
           : 'worktree';
         const normalizedQuestions = normalizePendingQuestions(data.pendingQuestions);
         const awaitingInput = Boolean(normalizedQuestions.length > 0 || data.awaitingInput === true);
+        const effectiveCreateMode = resolveEffectiveDispatchMode(readSettings());
+        const defaultCreatedAgent = effectiveCreateMode === 'cli'
+          ? 'CLI'
+          : (effectiveCreateMode === 'hybrid' ? 'Auto' : 'Antigravity');
         const newTask = {
           id: newId,
           title: data.title,
@@ -3208,7 +3254,7 @@ function runNativeFolderPicker(promptText, callback) {
           project: data.project !== undefined ? data.project : '',
           conversationId: data.conversationId || '',
           assignee: data.assignee !== undefined ? data.assignee : '',
-          assignedAgent: data.assignedAgent || data.assignee || 'Antigravity',
+          assignedAgent: data.assignedAgent || data.assignee || defaultCreatedAgent,
           tags: Array.isArray(data.tags) ? data.tags : (data.tags ? data.tags.split(',').map(s => s.trim()).filter(Boolean) : []),
           dependencies: Array.isArray(data.dependencies) ? data.dependencies : (data.dependencies ? [data.dependencies] : []),
           modifiedFiles: data.modifiedFiles || [],
@@ -3677,12 +3723,22 @@ function runNativeFolderPicker(promptText, callback) {
         }
         if (data.claimedBy && data.claimedBy !== prevTaskBeforeUpdate.claimedBy) {
           cancelTaskFailover(taskId);
+          if (!String(data.claimedBy).startsWith('cli:')) {
+            cancelActiveCliProcess(taskId);
+          }
           appendTaskEvent({
             taskId,
             type: 'task_claimed',
             claimedBy: tasks[index].claimedBy,
             claimedAt: tasks[index].claimedAt
           });
+        }
+        const updatedExplicitTarget = String(tasks[index].assignedAgent || tasks[index].assignee || '').trim().toLowerCase();
+        if (
+          tasks[index].status === 'in_progress' &&
+          (updatedExplicitTarget.startsWith('sentinel:') || normalizeProviderFamily(updatedExplicitTarget) === 'antigravity')
+        ) {
+          cancelActiveCliProcess(taskId);
         }
 
         const wasPendingConfirmation = prevTaskBeforeUpdate.requiresConfirmation && prevTaskBeforeUpdate.status === 'in_progress';
@@ -3762,9 +3818,10 @@ function runNativeFolderPicker(promptText, callback) {
           });
         }
 
-        // 若任務離開 in_progress，清理自身 queueState 並自動解除被此任務阻塞的排隊任務
+        // 若任務離開 in_progress，清理自身 queueState、終止殘留 CLI 行程並自動解除被此任務阻塞的排隊任務
         if (prevStatus === 'in_progress' && tasks[index].status !== 'in_progress') {
           cancelTaskFailover(taskId);
+          cancelActiveCliProcess(taskId);
           tasks[index].queueState = null;
           const waitingTasks = tasks.filter(t => t && t.id !== taskId && t.status === 'in_progress' && t.queueState && t.queueState.blockedByTaskId === taskId);
           if (waitingTasks.length > 0) {
@@ -3980,11 +4037,18 @@ function runNativeFolderPicker(promptText, callback) {
       let commitOutput = 'Commit 已觸發';
       let isCommitted = false;
       let hasError = false;
+      let commitStatus = 'commit_failed';
+      let hookBlocked = false;
       try {
+        if (task.status === 'review') {
+          syncProjectWorklogOnReview(projPath, task);
+        }
         const resObj = executeProjectCommit(projPath, task, customData);
         commitOutput = resObj.output;
         isCommitted = !!resObj.isCommitted;
         hasError = !!resObj.hasError;
+        commitStatus = resObj.status || commitStatus;
+        hookBlocked = Boolean(resObj.hookBlocked);
       } catch (err) {
         commitOutput = [err.stderr ? err.stderr.toString() : '', err.stdout ? err.stdout.toString() : '', err.message].filter(Boolean).join('\n\n') || '已處理 Commit';
         isCommitted = false;
@@ -4007,6 +4071,8 @@ function runNativeFolderPicker(promptText, callback) {
         res.end(JSON.stringify({
           success: false,
           isCommitted: false,
+          status: commitStatus,
+          hookBlocked,
           error: commitOutput,
           message: commitOutput,
           archivedTaskIds: []
@@ -4112,6 +4178,9 @@ function runNativeFolderPicker(promptText, callback) {
           shouldFallbackToInPlace = workspaceMode === 'worktree' && wtUntouched && (!hasPhysicalWorktree || mainRealDirty.length > 0);
 
           if (workspaceMode === 'worktree' && hasPhysicalWorktree && !shouldFallbackToInPlace) {
+            if (task.status === 'review') {
+              syncProjectWorklogOnReview(effectiveWorktreePath, task);
+            }
             const taskForMerge = { ...task };
             if (sub || bod !== undefined) {
               taskForMerge.commitMessage = {
@@ -4163,6 +4232,9 @@ function runNativeFolderPicker(promptText, callback) {
                 worktreePath: effectiveWorktreePath
               });
             }
+            if (task.status === 'review') {
+              syncProjectWorklogOnReview(projPath, task);
+            }
             const commitRes = await withRepoMergeLock(projPath, async () => {
               return executeProjectCommit(projPath, task, {
                 subject: sub,
@@ -4174,6 +4246,8 @@ function runNativeFolderPicker(promptText, callback) {
               res.end(JSON.stringify({
                 success: false,
                 isCommitted: false,
+                status: commitRes.status || (commitRes.hookBlocked ? 'pre_commit_failed' : 'commit_failed'),
+                hookBlocked: Boolean(commitRes.hookBlocked),
                 taskId,
                 error: commitRes.output || 'Git Commit 執行失敗',
                 message: commitRes.output || 'Git Commit 執行失敗'

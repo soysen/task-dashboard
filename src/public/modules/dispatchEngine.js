@@ -303,12 +303,15 @@ export function updateAssigneeLiveHint() {
       text: `目前有 ${matchingOnline} 個「${val}」家族實例運作中。`
     });
   } else {
+    const isAntigravity = fam === "antigravity";
     setAssigneeLiveHint(hintEl, {
       tone: "amber",
       icon: "alert-triangle",
-      text: mode === "hybrid"
-        ? `「${val}」目前無線上實例，移入進行中將由雙軌活分配自動補位至其他線上模型。`
-        : `「${val}」目前無線上實例；建議改選「自動活分配」或切換至「雙軌協同」模式。`
+      text: isAntigravity
+        ? "「Antigravity」目前無閒置哨兵；移入進行中將等待 Antigravity 哨兵認領，不會改派 CLI。"
+        : (mode === "hybrid"
+          ? `「${val}」目前無線上實例，移入進行中將由雙軌活分配自動補位至其他線上哨兵模型。`
+          : `「${val}」目前無線上實例；建議改選「自動活分配」或切換至「雙軌協同」模式。`)
     });
   }
 }

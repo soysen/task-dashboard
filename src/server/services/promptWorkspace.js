@@ -85,26 +85,135 @@ function syncWorktreeHookAssets(repoPath, worktreePath) {
   return synced;
 }
 
+function isTransientCommitHarnessPath(relPath) {
+  const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!norm) return false;
+  if (norm === '.github/worklog' || norm.startsWith('.github/worklog/')) return true;
+  if (norm === 'agent-status.md' || norm.endsWith('/agent-status.md')) return true;
+  if (norm.startsWith('.github/harness/plan/')) {
+    return path.posix.basename(norm).endsWith('-build-plan.md');
+  }
+  return false;
+}
+
 /**
- * 在 Worktree 提交並處理 pre-commit：先補齊 Hook 資產；Hook 自動修正檔案（formatter / lint --fix）
- * 造成失敗時，重新 add 後重試一次；最終失敗回傳含 Hook 輸出的結構化結果。
+ * 避免 git add -A 將未追蹤的執行期工作紀錄（agent-status.md / *-build-plan.md）誤納入提交。
+ * 僅撤回本次新增 (status === 'A') 的暫存檔；已受版本控制的檔案保留原有異動。
+ */
+function unstageTransientHarnessFiles(workDir, env = process.env) {
+  const unstaged = [];
+  if (!workDir || !fs.existsSync(workDir)) return unstaged;
+  try {
+    const raw = execFileSync('git', ['-C', workDir, 'diff', '--cached', '--name-status'], {
+      encoding: 'utf8', env, timeout: 5000, stdio: ['ignore', 'pipe', 'ignore']
+    });
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const parts = line.split('\t');
+      const status = (parts[0] || '').trim();
+      const relPath = (parts[parts.length - 1] || '').trim();
+      if (status.startsWith('A') && isTransientCommitHarnessPath(relPath)) {
+        try {
+          execFileSync('git', ['-C', workDir, 'rm', '-q', '--cached', '--', relPath], {
+            env, timeout: 5000, stdio: 'ignore'
+          });
+          unstaged.push(relPath);
+        } catch (e) {
+          try {
+            execFileSync('git', ['-C', workDir, 'reset', '-q', '--', relPath], {
+              env, timeout: 5000, stdio: 'ignore'
+            });
+            unstaged.push(relPath);
+          } catch (_) {}
+        }
+      }
+    }
+  } catch (e) {}
+  return unstaged;
+}
+
+/**
+ * 建構不綁定 task-id 且非互動的 Git Commit 環境變數，確保 pre-commit 僅驗證實際 staged 異動。
+ */
+function buildDecoupledCommitEnv(env = process.env) {
+  const nextEnv = {
+    ...(env || process.env),
+    GIT_TERMINAL_PROMPT: '0',
+    GCM_INTERACTIVE: 'never',
+    HARNESS_PRE_COMMIT_STAGED_ONLY: '1'
+  };
+  delete nextEnv.TASK_ID;
+  return nextEnv;
+}
+
+/**
+ * 若工作區的 .github/worklog/agent-status.md 未納入本次 staged 異動，
+ * 於執行 git commit 期間暫時移出該執行期檔案並於 finally 還原，防止舊式 pre-commit 誤讀殘留 task-id 狀態阻斷提交。
+ */
+function withUnstagedWorklogIsolated(workDir, env, fn) {
+  const statusAbsPath = path.join(workDir, '.github', 'worklog', 'agent-status.md');
+  let snapshot = null;
+  try {
+    if (fs.existsSync(statusAbsPath)) {
+      const stagedRaw = execFileSync('git', ['-C', workDir, 'diff', '--cached', '--name-only'], {
+        encoding: 'utf8', env, timeout: 5000, stdio: ['ignore', 'pipe', 'ignore']
+      });
+      const stagedSet = new Set(stagedRaw.split(/\r?\n/).map(s => s.trim().replace(/\\/g, '/')).filter(Boolean));
+      if (!stagedSet.has('.github/worklog/agent-status.md')) {
+        const stat = fs.statSync(statusAbsPath);
+        snapshot = {
+          content: fs.readFileSync(statusAbsPath),
+          mode: stat.mode,
+          atime: stat.atime,
+          mtime: stat.mtime
+        };
+        fs.unlinkSync(statusAbsPath);
+      }
+    }
+  } catch (e) {
+    snapshot = null;
+  }
+
+  try {
+    return fn();
+  } finally {
+    if (snapshot) {
+      try {
+        fs.mkdirSync(path.dirname(statusAbsPath), { recursive: true });
+        fs.writeFileSync(statusAbsPath, snapshot.content, { mode: snapshot.mode });
+        fs.utimesSync(statusAbsPath, snapshot.atime, snapshot.mtime);
+      } catch (e) {}
+    }
+  }
+}
+
+/**
+ * 在 Worktree 或主工作區提交並處理 pre-commit：先補齊 Hook 資產、移除未追蹤暫存 worklog、隔離未 staged 的 agent-status.md；
+ * Hook 自動修正檔案（formatter / lint --fix）造成失敗時，重新 add 並再剔除暫存 worklog 後重試一次；最終失敗回傳含 Hook 輸出的結構化結果。
  */
 function commitWithHookRetry(repoPath, worktreePath, commitArgs, env = process.env) {
+  const commitEnv = buildDecoupledCommitEnv(env);
   const git = (args, opts = {}) => execFileSync('git', ['-C', worktreePath, ...args], {
-    encoding: 'utf8', env, timeout: 60000, stdio: ['ignore', 'pipe', 'pipe'], ...opts
+    encoding: 'utf8', env: commitEnv, timeout: 60000, stdio: ['ignore', 'pipe', 'pipe'], ...opts
   });
   syncWorktreeHookAssets(repoPath, worktreePath);
+  unstageTransientHarnessFiles(worktreePath, commitEnv);
   const outputs = [];
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
-      git(['commit', ...commitArgs]);
+      withUnstagedWorklogIsolated(worktreePath, commitEnv, () => {
+        git(['commit', ...commitArgs]);
+      });
       return { ok: true, attempts: attempt };
     } catch (err) {
       outputs.push([err.stderr, err.stdout, err.message].filter(Boolean).map(String).join('\n').trim());
       let dirtyAfterHook = false;
       try { dirtyAfterHook = git(['diff', '--name-only']).trim().length > 0; } catch (e) {}
       if (attempt === 1 && hasPreCommitHook(worktreePath) && dirtyAfterHook) {
-        try { git(['add', '-A']); } catch (e) {}
+        try {
+          git(['add', '-A']);
+          unstageTransientHarnessFiles(worktreePath, commitEnv);
+        } catch (e) {}
         continue;
       }
       break;
@@ -115,5 +224,5 @@ function commitWithHookRetry(repoPath, worktreePath, commitArgs, env = process.e
 
 module.exports = {
   resolvePromptRoot, readPromptDoc, scanPromptGithubInfo, resolveHooksDir, hasPreCommitHook,
-  syncWorktreeHookAssets, commitWithHookRetry
+  syncWorktreeHookAssets, unstageTransientHarnessFiles, commitWithHookRetry
 };

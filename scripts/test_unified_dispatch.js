@@ -137,6 +137,27 @@ async function runUnitTests() {
     assert.notEqual(decisionOfflineFamily.action, 'none', '目標家族離線時 Hybrid 應自動補位至現有線上模型');
     assert.equal(decisionOfflineFamily.fallbackFromOfflineTarget, 'Claude');
 
+    // 明確指定 Antigravity 時：無空閒 Antigravity 哨兵或處於 CLI 模式亦不得被 CLI 搶單接手
+    const noSentinelRegistry = { idleSentinels: [], busyDesktopAgents: [], readyCliWorkers: mockRegistry.readyCliWorkers };
+    const decisionExplicitAgyOffline = dispatchRouter.decideTaskDispatch(
+      { id: 'T-3', title: 'Antigravity only', description: 'short', status: 'in_progress', assignee: 'Antigravity', assignedAgent: 'Antigravity' },
+      { settings: { dispatchMode: 'hybrid', enableCliAgent: true }, liveRegistry: noSentinelRegistry }
+    );
+    assert.equal(decisionExplicitAgyOffline.action, 'none', '明確指定 Antigravity 時即使哨兵離線也不得改派 CLI');
+
+    const decisionExplicitAgyOnline = dispatchRouter.decideTaskDispatch(
+      { id: 'T-4', title: 'Antigravity online', description: 'short', status: 'in_progress', assignee: 'Antigravity', assignedAgent: 'Antigravity' },
+      { settings: { dispatchMode: 'hybrid', enableCliAgent: true }, liveRegistry: mockRegistry }
+    );
+    assert.equal(decisionExplicitAgyOnline.action, 'sentinel');
+    assert.equal(decisionExplicitAgyOnline.failoverMs, 0, '明確指定 Antigravity 時不得設定轉派 CLI 之 Failover 計時器');
+
+    const decisionCliModeExplicitAgy = dispatchRouter.decideTaskDispatch(
+      { id: 'T-5', title: 'Antigravity in CLI mode', description: 'short', status: 'in_progress', assignee: 'Antigravity', assignedAgent: 'Antigravity' },
+      { settings: { dispatchMode: 'cli', enableCliAgent: true }, liveRegistry: noSentinelRegistry }
+    );
+    assert.equal(decisionCliModeExplicitAgy.action, 'none', '純 CLI 模式下明確指定 Antigravity 亦不得被 CLI 強行接手');
+
     console.log('  ✅ 單元測試：dispatchRouter 評分、Auto/cli:/sentinel: 過濾與防搶單通過');
   } finally {
     if (prevDataDir === undefined) delete process.env.TASK_DASHBOARD_DATA_DIR;
@@ -297,6 +318,38 @@ process.stdout.write('Done\\nnpm test PASS (Exit Code: 0)\\n');
 
     // 先將該卡退回 todo 以釋放哨兵窗口進行後續測試
     await fetch(`${base}/api/tasks/${encodeURIComponent(autoTask.id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'todo' })
+    });
+
+    // Test 2b: Hybrid 模式明確指定 Antigravity 且無其他 CLI 搶單時，即使逾時也不得由 CLI 接手
+    const cliLinesBeforeAgy = fs.existsSync(cliMarkerFile) ? fs.readFileSync(cliMarkerFile, 'utf8').trim().split('\n').filter(Boolean).length : 0;
+    await fetch(base + '/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dispatchMode: 'hybrid', sentinelFailoverSeconds: 1 })
+    });
+    const agyTaskRes = await fetch(base + '/api/tasks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Explicit Antigravity task must not failover to CLI',
+        description: 'Must wait for Antigravity sentinel only',
+        project: 'unified-proj',
+        status: 'in_progress',
+        assignee: 'Antigravity',
+        assignedAgent: 'Antigravity',
+        workspaceMode: 'in_place'
+      })
+    });
+    assert.equal(agyTaskRes.status, 201);
+    const agyTask = await agyTaskRes.json();
+    assert.equal(agyTask.dispatchRoute?.channel, 'desktop_ai');
+    await sleep(1400);
+    const cliLinesAfterAgy = fs.existsSync(cliMarkerFile) ? fs.readFileSync(cliMarkerFile, 'utf8').trim().split('\n').filter(Boolean).length : 0;
+    assert.equal(cliLinesAfterAgy, cliLinesBeforeAgy, '明確指定 Antigravity 之任務不得於 Failover 逾時後改派 CLI');
+    await fetch(`${base}/api/tasks/${encodeURIComponent(agyTask.id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status: 'todo' })

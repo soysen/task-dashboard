@@ -2637,6 +2637,14 @@ assert.strictEqual(mockHtmlElement.style.fontSize, '16px', '尚未載入遠端�
     console.log('  ✅ TASK-286: Copilot CLI 快速預設與 window 掛載測試通過');
   }
 
+  // 驗證 TASK-308: reviewLandStudio 面對 pre_commit_failed 必須顯示一鍵 AI 自動修復按鈕與綁定 window
+  {
+    assert(modulesContent.includes('window.autoFixLandErrorWithAgent = autoFixLandErrorWithAgent;'), 'autoFixLandErrorWithAgent 必須掛載至 window');
+    assert(modulesContent.includes("autoFixLandErrorWithAgent('"), 'reviewLandStudio pre-commit 錯誤區塊應提供「交由 AI 自動修復」按鈕');
+    assert(modulesContent.includes("data.status === \"pre_commit_failed\""), 'landTaskChanges 必須識別 pre_commit_failed 狀態');
+    console.log('  ✅ TASK-308: Review Land Studio pre-commit 錯誤修復入口驗證通過');
+  }
+
   console.log('🎉 所有前端核心互動邏輯與防禦機制測試通過！\n');
 })().catch(err => {
   console.error(err);

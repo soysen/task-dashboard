@@ -3,7 +3,15 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { resolvePromptRoot, readPromptDoc, scanPromptGithubInfo, hasPreCommitHook, syncWorktreeHookAssets, commitWithHookRetry } = require('../src/server/services/promptWorkspace');
+const {
+  resolvePromptRoot,
+  readPromptDoc,
+  scanPromptGithubInfo,
+  hasPreCommitHook,
+  syncWorktreeHookAssets,
+  unstageTransientHarnessFiles,
+  commitWithHookRetry
+} = require('../src/server/services/promptWorkspace');
 const { scanProjectGithubInfo } = require('../src/server/services/harnessService');
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { stdio: 'ignore' });
@@ -79,4 +87,44 @@ try {
   console.log('  ✅ Worktree pre-commit 資產同步與 Hook 自動修正重試驗證通過');
 } finally {
   fs.rmSync(tmp2, { recursive: true, force: true });
+}
+
+// 解耦 task-id 與未 staged 之 agent-status.md：pre-commit 應只針對實際 staged 異動檢驗，且不誤提交暫存 worklog 或被 shell 字元破壞
+const tmp3 = fs.mkdtempSync(path.join(os.tmpdir(), 'hook-decouple-'));
+try {
+  const r = path.join(tmp3, 'repo');
+  fs.mkdirSync(path.join(r, '.git', 'hooks'), { recursive: true });
+  fs.mkdirSync(path.join(r, '.github', 'worklog'), { recursive: true });
+  fs.mkdirSync(path.join(r, '.github', 'harness', 'plan'), { recursive: true });
+  const id = ['-c', 'user.name=t', '-c', 'user.email=t@t'];
+  git(r, 'init', '-q');
+  fs.writeFileSync(path.join(r, 'app.js'), 'const v = 1;\n');
+  git(r, ...id, 'add', 'app.js');
+  git(r, ...id, 'commit', '-qn', '-m', 'init');
+
+  fs.writeFileSync(
+    path.join(r, '.git', 'hooks', 'pre-commit'),
+    '#!/bin/sh\nif [ -n "$TASK_ID" ]; then echo "TASK_ID must not be bound" >&2; exit 1; fi\nif [ -f .github/worklog/agent-status.md ]; then echo "unstaged agent-status.md should be isolated" >&2; exit 1; fi\nexit 0\n',
+    { mode: 0o755 }
+  );
+  const statusContent = '# Agent Status\n\n- ID: TASK-999\n- Status: 進行中\n- Evidence: 進行中\n';
+  fs.writeFileSync(path.join(r, '.github', 'worklog', 'agent-status.md'), statusContent);
+  fs.writeFileSync(path.join(r, '.github', 'harness', 'plan', 'task-999-build-plan.md'), '# plan\n');
+  fs.writeFileSync(path.join(r, 'app.js'), 'const v = 2;\n');
+  git(r, 'add', '-A');
+
+  const env = { ...process.env, TASK_ID: 'TASK-999', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
+  const unstaged = unstageTransientHarnessFiles(r, env);
+  assert(unstaged.includes('.github/worklog/agent-status.md'), '應自動剔除未追蹤之 agent-status.md');
+  assert(unstaged.includes('.github/harness/plan/task-999-build-plan.md'), '應自動剔除未追蹤之 build-plan');
+
+  const literalBody = 'verified via `npm test` and $(echo literal)';
+  const res = commitWithHookRetry(r, r, ['-m', 'fix(core): decouple pre-commit', '-m', literalBody], env);
+  assert.strictEqual(res.ok, true, `pre-commit 不應被 TASK_ID 或未納入提交之 agent-status.md 阻斷: ${res.output}`);
+  assert.strictEqual(fs.readFileSync(path.join(r, '.github', 'worklog', 'agent-status.md'), 'utf8'), statusContent, 'commit 後必須完整還原工作區 agent-status.md');
+  const committedMsg = execFileSync('git', ['-C', r, 'log', '-1', '--format=%B'], { encoding: 'utf8' });
+  assert(committedMsg.includes(literalBody), 'Commit 內文含反引號與 $() 時必須原樣寫入不得經由 shell 展開');
+  console.log('  ✅ Pre-commit 解耦 TASK_ID、暫存 worklog 隔離與參數化訊息驗證通過');
+} finally {
+  fs.rmSync(tmp3, { recursive: true, force: true });
 }

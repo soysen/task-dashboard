@@ -434,7 +434,16 @@ function decideTaskDispatch(task, { settings = {}, liveRegistry, activeCliProces
   const needsInteractive = Boolean(task.requiresConfirmation || task.riskDoor === 'one-way');
   const excludeSet = new Set(Array.isArray(excludeClaimerIds) ? excludeClaimerIds : []);
   const idleSentinels = (registry.idleSentinels || []).filter(w => !excludeSet.has(w.claimerId));
+  const busyDesktopAgents = registry.busyDesktopAgents || [];
   const readyCliWorkers = (registry.readyCliWorkers || []).filter(w => w.available);
+  const isExplicitSentinel = cleanAssignee.startsWith('sentinel:');
+  const requestedFamily = isExplicitSentinel
+    ? normalizeProviderFamily(rawAssignee.slice('sentinel:'.length).trim().split(':')[0])
+    : normalizeProviderFamily(cleanAssignee);
+  const isGenericAssignee = !requestedFamily || requestedFamily === 'all';
+  const isExplicitCli = cleanAssignee === 'cli' || cleanAssignee.startsWith('cli:');
+  const isExplicitAntigravity = !isGenericAssignee && !isExplicitCli && requestedFamily === 'antigravity';
+  const isRequestedFamilyBusy = !isGenericAssignee && busyDesktopAgents.some(w => matchesSentinelProvider(w, requestedFamily));
 
   const buildDefaultCliWorker = () => {
     const primary = readyCliWorkers.find(w => w.isConfiguredDefault) || readyCliWorkers[0];
@@ -469,7 +478,7 @@ function decideTaskDispatch(task, { settings = {}, liveRegistry, activeCliProces
   }
 
   if (mode === 'desktop_ai') {
-    const fam = cleanAssignee.startsWith('sentinel:') ? '' : normalizeProviderFamily(cleanAssignee);
+    const fam = isExplicitSentinel ? '' : normalizeProviderFamily(cleanAssignee);
     const matching = idleSentinels.filter(w => matchesSentinelProvider(w, fam) && matchesSentinelTier(w, taskTier));
     if (matching.length === 0) {
       return { action: 'none', reason: 'no_idle_sentinel' };
@@ -490,9 +499,18 @@ function decideTaskDispatch(task, { settings = {}, liveRegistry, activeCliProces
     if (settings && settings.autoTriggerOnInProgress === false) {
       return { action: 'none', reason: 'auto_trigger_disabled' };
     }
+    // 明確指定 Antigravity 或特定 Desktop 哨兵實例時，禁止由 CLI 強行接手
+    if (isExplicitSentinel || isExplicitAntigravity) {
+      return { action: 'none', reason: 'explicit_desktop_target_excluded_from_cli' };
+    }
     let chosenCli = null;
     if (cleanAssignee.startsWith('cli:')) {
       chosenCli = readyCliWorkers.find(w => w.id.toLowerCase() === cleanAssignee || `cli:${w.provider}` === cleanAssignee);
+    } else if (!isGenericAssignee && !isExplicitCli) {
+      chosenCli = readyCliWorkers.find(w => w.provider === requestedFamily);
+      if (!chosenCli) {
+        return { action: 'none', reason: 'explicit_desktop_target_excluded_from_cli' };
+      }
     }
     return {
       action: 'cli',
@@ -509,7 +527,7 @@ function decideTaskDispatch(task, { settings = {}, liveRegistry, activeCliProces
   const cliPool = allowAutoCli ? readyCliWorkers : [];
 
   // 明確指定 CLI 執行器
-  if (cleanAssignee === 'cli' || cleanAssignee.startsWith('cli:')) {
+  if (isExplicitCli) {
     const targetCli = cleanAssignee === 'cli:default' || cleanAssignee === 'cli'
       ? (cliPool.find(w => w.isConfiguredDefault) || cliPool[0])
       : cliPool.find(w => w.id.toLowerCase() === cleanAssignee || `cli:${w.provider}` === cleanAssignee);
@@ -529,13 +547,28 @@ function decideTaskDispatch(task, { settings = {}, liveRegistry, activeCliProces
   }
 
   // 明確指定單一線上哨兵實例
-  if (cleanAssignee.startsWith('sentinel:')) {
+  if (isExplicitSentinel) {
     const targetRef = rawAssignee.slice('sentinel:'.length).trim();
+    const refFamily = normalizeProviderFamily(targetRef.split(':')[0]);
+    const effectiveFailoverMs = refFamily === 'antigravity' ? 0 : failoverMs;
     const exactSentinel = idleSentinels.find(w => w.claimerId === targetRef || w.id === rawAssignee);
     if (exactSentinel) {
-      return { action: 'sentinel', worker: exactSentinel, failoverMs, reason: 'explicit_sentinel' };
+      return { action: 'sentinel', worker: exactSentinel, failoverMs: effectiveFailoverMs, reason: 'explicit_sentinel' };
     }
-    const refFamily = normalizeProviderFamily(targetRef.split(':')[0]);
+    const isExactSentinelBusy = busyDesktopAgents.some(w => w.claimerId === targetRef || w.id === rawAssignee);
+    if (isExactSentinelBusy || refFamily === 'antigravity') {
+      const sameFamilySentinel = idleSentinels.find(w => matchesSentinelProvider(w, refFamily) && matchesSentinelTier(w, taskTier));
+      if (sameFamilySentinel) {
+        return {
+          action: 'sentinel',
+          worker: sameFamilySentinel,
+          failoverMs: effectiveFailoverMs,
+          fallbackFromOfflineTarget: rawAssignee,
+          reason: 'sentinel_fallback_same_family'
+        };
+      }
+      return { action: 'none', reason: isExactSentinelBusy ? 'explicit_target_busy_wait' : 'explicit_antigravity_waiting_sentinel' };
+    }
     const sameFamilySentinel = idleSentinels.find(w => matchesSentinelProvider(w, refFamily) && matchesSentinelTier(w, taskTier));
     if (sameFamilySentinel) {
       return {
@@ -546,14 +579,14 @@ function decideTaskDispatch(task, { settings = {}, liveRegistry, activeCliProces
         reason: 'sentinel_fallback_same_family'
       };
     }
-    if (cliPool.length > 0) {
-      const sameFamilyCli = cliPool.find(w => w.provider === refFamily) || cliPool.find(w => w.isConfiguredDefault) || cliPool[0];
+    const sameFamilyCli = cliPool.find(w => w.provider === refFamily);
+    if (sameFamilyCli) {
       return {
         action: 'cli',
         worker: sameFamilyCli,
         failoverMs: 0,
         fallbackFromOfflineTarget: rawAssignee,
-        reason: 'sentinel_offline_fallback_cli'
+        reason: 'sentinel_offline_fallback_same_family_cli'
       };
     }
     if (idleSentinels.length > 0) {
@@ -565,19 +598,24 @@ function decideTaskDispatch(task, { settings = {}, liveRegistry, activeCliProces
         reason: 'sentinel_offline_fallback_any_sentinel'
       };
     }
-    return { action: 'none', reason: 'no_live_workers' };
+    return { action: 'none', reason: 'explicit_sentinel_waiting' };
   }
 
   // Auto / All / 平台家族：從運作中模型動態評分活分配
-  const requestedFamily = normalizeProviderFamily(cleanAssignee);
-  const isGeneric = !requestedFamily || requestedFamily === 'all';
   let filteredSentinels = idleSentinels.filter(w => matchesSentinelProvider(w, requestedFamily) && matchesSentinelTier(w, taskTier));
-  let filteredClis = isGeneric ? cliPool : cliPool.filter(w => w.provider === requestedFamily);
+  let filteredClis = isGenericAssignee ? cliPool : cliPool.filter(w => w.provider === requestedFamily);
   let fallbackFromOfflineTarget = null;
 
-  if (!isGeneric && filteredSentinels.length === 0 && filteredClis.length === 0) {
+  if (!isGenericAssignee && filteredSentinels.length === 0 && filteredClis.length === 0) {
+    // 明確指定 Antigravity（或該家族 Desktop Agent 正忙碌中）時，僅等待所屬哨兵，不得改派跨家族 CLI
+    if (isExplicitAntigravity || isRequestedFamilyBusy) {
+      return {
+        action: 'none',
+        reason: isRequestedFamilyBusy ? 'explicit_target_busy_wait' : 'explicit_antigravity_waiting_sentinel'
+      };
+    }
     filteredSentinels = idleSentinels.filter(w => matchesSentinelTier(w, taskTier));
-    filteredClis = cliPool;
+    filteredClis = filteredSentinels.length > 0 ? [] : cliPool;
     fallbackFromOfflineTarget = rawAssignee;
   }
 
@@ -594,11 +632,12 @@ function decideTaskDispatch(task, { settings = {}, liveRegistry, activeCliProces
     .sort((a, b) => b.score - a.score);
 
   const winner = scored[0];
+  const winnerFailoverMs = (winner.worker.channel === 'desktop_ai' && !isExplicitAntigravity) ? failoverMs : 0;
   return {
     action: winner.worker.channel === 'cli' ? 'cli' : 'sentinel',
     worker: winner.worker,
     score: winner.score,
-    failoverMs: winner.worker.channel === 'desktop_ai' ? failoverMs : 0,
+    failoverMs: winnerFailoverMs,
     fallbackFromOfflineTarget,
     reason: fallbackFromOfflineTarget ? 'hybrid_offline_family_fallback' : 'hybrid_scored'
   };

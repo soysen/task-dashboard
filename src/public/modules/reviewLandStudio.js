@@ -7,6 +7,7 @@ let _landSubjectTouched = false;
 let _landBodyTouched = false;
 let _commitDrawerExpanded = false;
 let _feedbackDrawerExpanded = false;
+let _lastLandErrorMessage = "";
 
 function resolveLandTargetBranch(task) {
   if (!task) return "main";
@@ -101,12 +102,14 @@ function setLandErrorBox(message, options = {}) {
   const box = document.getElementById("reviewLandErrorBox");
   if (!box) return;
   if (!message) {
+    _lastLandErrorMessage = "";
     box.classList.add("hidden");
     box.innerHTML = "";
     return;
   }
 
-  const { taskId = "", projectId = "", requiresConfirmation = false, showSwitchWorktree = false, showOpenEditor = false, openWorktree = false } = options;
+  _lastLandErrorMessage = String(message);
+  const { taskId = "", projectId = "", requiresConfirmation = false, showSwitchWorktree = false, showOpenEditor = false, showAutoFix = false, openWorktree = false } = options;
   const safeTaskAttr = escapeHtml(taskId);
   const safeProjAttr = escapeHtml(projectId);
   const openInWorktree = Boolean(openWorktree && safeTaskAttr);
@@ -123,6 +126,11 @@ function setLandErrorBox(message, options = {}) {
             ${requiresConfirmation ? `
               <button type="button" onclick="landTaskChanges(event, { confirmOneWayMerge: true })" class="px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-semibold transition cursor-pointer">
                 確認寫入目標分支
+              </button>
+            ` : ""}
+            ${showAutoFix && safeTaskAttr ? `
+              <button type="button" onclick="autoFixLandErrorWithAgent('${safeTaskAttr}')" class="px-2.5 py-1 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold transition cursor-pointer">
+                交由 AI 自動修復
               </button>
             ` : ""}
             ${showSwitchWorktree && safeTaskAttr ? `
@@ -440,6 +448,12 @@ async function landTaskChanges(event, extraOptions = {}) {
         const activeTask = tasks.find(t => t.id === taskId) || currentModalEditingTask;
         const isWorktreeTask = isTaskAlreadyWorktree(taskId);
         const isDirtyMainErr = data.status === "dirty_main_workspace";
+        const isPreCommitOrVerifyErr = Boolean(
+          data.hookBlocked ||
+          data.status === "pre_commit_failed" ||
+          data.status === "commit_failed" ||
+          data.status === "verification_failed"
+        );
         const showOpenEditor = Boolean(
           activeTask?.project &&
           data.status !== "one_way_requires_confirmation" &&
@@ -447,7 +461,7 @@ async function landTaskChanges(event, extraOptions = {}) {
             data.status === "dirty_main_workspace" ||
             data.status === "rebase_conflict" ||
             data.status === "conflict" ||
-            (isWorktreeTask && (data.status === "verification_failed" || data.status === "commit_failed")))
+            isPreCommitOrVerifyErr)
         );
         setLandErrorBox(errMsg, {
           taskId,
@@ -455,6 +469,7 @@ async function landTaskChanges(event, extraOptions = {}) {
           requiresConfirmation: Boolean(data.requiresConfirmation),
           showSwitchWorktree: showSwitch,
           showOpenEditor,
+          showAutoFix: Boolean(data.hookBlocked || data.status === "pre_commit_failed" || data.status === "verification_failed"),
           openWorktree: Boolean(isWorktreeTask && !isDirtyMainErr)
         });
         showToast(`提交失敗：${errMsg}`);
@@ -505,10 +520,38 @@ async function switchWorkspaceToWorktreeAndStart(taskId) {
   }
 }
 
+async function autoFixLandErrorWithAgent(taskId) {
+  const id = taskId || document.getElementById("formTaskId")?.value || _activeLandTaskId;
+  if (!id) return;
+  const errMsg = (_lastLandErrorMessage || "Pre-commit 或驗證門禁失敗").trim();
+  const feedbackMsg = `提交遭到 Pre-Commit 或驗證門禁阻斷，請依實際異動內容排查並修復以下錯誤，重新通過 Pre-Commit 與測試後交付：\n\n${errMsg}`;
+  try {
+    const res = await fetch(`/api/tasks/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        status: "in_progress",
+        feedback: feedbackMsg,
+        updatedAt: new Date().toISOString()
+      })
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || `HTTP ${res.status}`);
+    }
+    showToast(`已退回任務 ${id} 並交由 AI 自動修復`);
+    if (typeof window.closeModal === "function") window.closeModal();
+    await loadData();
+  } catch (err) {
+    showToast(`交由 AI 修復失敗：${err.message}`);
+  }
+}
+
 export {
   initReviewLandPanel,
   checkTaskBaseDrift,
   landTaskChanges,
+  autoFixLandErrorWithAgent,
   switchWorkspaceToWorktreeAndStart,
   regenerateLandCommitMessage,
   toggleLandCommitDrawer,
@@ -522,6 +565,7 @@ if (typeof window !== "undefined") {
   window.initReviewLandPanel = initReviewLandPanel;
   window.checkTaskBaseDrift = checkTaskBaseDrift;
   window.landTaskChanges = landTaskChanges;
+  window.autoFixLandErrorWithAgent = autoFixLandErrorWithAgent;
   window.switchWorkspaceToWorktreeAndStart = switchWorkspaceToWorktreeAndStart;
   window.regenerateLandCommitMessage = regenerateLandCommitMessage;
   window.toggleLandCommitDrawer = toggleLandCommitDrawer;
