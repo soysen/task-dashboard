@@ -128,6 +128,7 @@ function prepareTaskWorkspaceOnStart(projPath, task, allTasks = []) {
     }
     if (task.worktreePath && fs.existsSync(task.worktreePath)) {
       linkWorktreeNodeModules(cleanRepo, task.worktreePath);
+      syncWorktreeHookAssets(cleanRepo, task.worktreePath);
       if (!task.branchName) task.branchName = `td/${task.id}`;
       if (!task.baseBranch || !task.targetBranch || !task.baseCommit) {
         const info = getGitBranchInfo(cleanRepo);
@@ -287,6 +288,7 @@ const {
   readPromptDoc,
   scanPromptGithubInfo,
   hasPreCommitHook,
+  syncWorktreeHookAssets,
   unstageTransientHarnessFiles,
   commitWithHookRetry
 } = require('./services/promptWorkspace');
