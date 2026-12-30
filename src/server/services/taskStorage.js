@@ -511,6 +511,18 @@ function getNextTaskId(tasks) {
   };
   inspectList(tasks);
   inspectList(readArchivedTasks());
+  try {
+    const logsDir = path.join(resolveDataDir(), 'logs');
+    if (fs.existsSync(logsDir)) {
+      fs.readdirSync(logsDir).forEach(fileName => {
+        const match = String(fileName || '').match(/^TASK-(\d+)\.log$/i);
+        if (match) {
+          const num = parseInt(match[1], 10);
+          if (num > maxId) maxId = num;
+        }
+      });
+    }
+  } catch (e) {}
   return `TASK-${String(maxId + 1).padStart(3, '0')}`;
 }
 

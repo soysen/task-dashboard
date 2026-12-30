@@ -2645,6 +2645,129 @@ assert.strictEqual(mockHtmlElement.style.fontSize, '16px', '尚未載入遠端�
     console.log('  ✅ TASK-308: Review Land Studio pre-commit 錯誤修復入口驗證通過');
   }
 
+  // 驗證 TASK-322: 新建 todo 任務不誤拉舊 log & createPrModal 遮罩拖曳／按鍵防誤關
+  {
+    const modalSource322 = fs.readFileSync(path.join(__dirname, '../src/public/modules/modal.js'), 'utf8');
+    assert(
+      modalSource322.includes('if (task.status === \'todo\' && !hasPriorTodoHistory)'),
+      'modal.js 針對無執行歷史之全新 todo 任務必須避免補拉 /api/tasks/:id/log'
+    );
+
+    // 測試 createPrModal 遮罩拖曳選字放開不誤關、直接點擊遮罩可關閉、Enter / IME Escape 不冒泡與自動聚焦
+    const listeners = {};
+    let modalAttached = false;
+    const mockTitleInput = { focused: false, focus() { this.focused = true; } };
+    const mockModalEl = {
+      id: 'createPrModal',
+      className: '',
+      innerHTML: '',
+      classList: { contains: () => false },
+      querySelector: (sel) => (sel === '#prTitleInput' ? mockTitleInput : null),
+      addEventListener: (type, fn) => { listeners[type] = fn; },
+      remove: () => { modalAttached = false; }
+    };
+    const prGuardCtx = vm.createContext({
+      document: {
+        getElementById: (id) => {
+          if (id === 'createPrModal') return modalAttached ? mockModalEl : null;
+          if (id === 'prTitleInput') return modalAttached ? mockTitleInput : null;
+          return null;
+        },
+        createElement: () => mockModalEl,
+        body: { appendChild: () => { modalAttached = true; } }
+      },
+      window: { lucide: null },
+      projectBranchesMap: { 'proj-322': { defaultBranch: 'main', branches: [{ name: 'main' }, { name: 'feat/pr' }] } },
+      branchRemoteStatusMap: {},
+      projects: [{ id: 'proj-322', requirePr: false }],
+      currentBranch: 'feat/pr',
+      buildPrSummaryFromDoneTasks: () => ({ title: 'PR title', description: 'Line 1' }),
+      escapeAttrJs: (s) => String(s || ''),
+      escapeHtml: (s) => String(s || ''),
+      renderContextualHeaderActions: () => {}
+    });
+    const branchNavSource322 = fs.readFileSync(path.join(__dirname, '../src/public/modules/branchNavigator.js'), 'utf8');
+    const closeFnMatch = branchNavSource322.match(/function closeCreatePrModal\(\) \{[\s\S]*?\n\}/);
+    const openFnMatch = branchNavSource322.match(/function openCreatePrModal\(projectId, sourceBranch, targetBranch, options = \{\}\) \{[\s\S]*?\n\}/);
+    assert(closeFnMatch && openFnMatch, '必須找到 openCreatePrModal 與 closeCreatePrModal');
+    vm.runInContext(`let _lastPrConflictState = null;\n${closeFnMatch[0]}\n${openFnMatch[0]}`, prGuardCtx);
+    prGuardCtx.openCreatePrModal('proj-322', 'feat/pr', 'main');
+
+    assert.strictEqual(modalAttached, true, 'openCreatePrModal 後彈窗必須掛載顯示');
+    assert.strictEqual(mockTitleInput.focused, true, 'openCreatePrModal 後必須自動聚焦 #prTitleInput');
+    assert(typeof listeners.mousedown === 'function' && typeof listeners.click === 'function' && typeof listeners.keydown === 'function', 'createPrModal 必須綁定 mousedown、click 與 keydown 防護');
+
+    // 情境 1：在 textarea 內 mousedown，拖曳至遮罩外 click 放開 -> 不可關閉
+    const innerTextarea = { tagName: 'TEXTAREA' };
+    listeners.mousedown({ target: innerTextarea });
+    listeners.click({ type: 'click', target: mockModalEl });
+    assert.strictEqual(modalAttached, true, '對話框內拖曳選字至遮罩外放開不可誤關 #createPrModal');
+
+    // 情境 2：在 textarea 按換行 Enter / Shift+Enter / IME Enter -> 必須 stopPropagation 且不可關閉
+    let enterStopped = false;
+    listeners.keydown({ key: 'Enter', metaKey: false, ctrlKey: false, altKey: false, isComposing: false, keyCode: 13, stopPropagation: () => { enterStopped = true; } });
+    assert.strictEqual(enterStopped, true, 'PR 彈窗內一般 Enter 必須阻擋向上冒泡');
+    assert.strictEqual(modalAttached, true, 'PR 彈窗內 Enter 換行不可關閉彈窗');
+
+    let imeEscStopped = false;
+    listeners.keydown({ key: 'Escape', isComposing: true, keyCode: 229, stopPropagation: () => { imeEscStopped = true; } });
+    assert.strictEqual(imeEscStopped, true, 'PR 彈窗內 IME 組字 Escape 必須阻擋向上冒泡');
+    assert.strictEqual(modalAttached, true, 'PR 彈窗內 IME 組字 Escape 不可關閉彈窗');
+
+    // 情境 3：直接 mousedown + click 皆在遮罩本體 -> 應正常關閉
+    listeners.mousedown({ target: mockModalEl });
+    listeners.click({ type: 'click', target: mockModalEl });
+    assert.strictEqual(modalAttached, false, '直接點擊遮罩本體應可正常關閉 #createPrModal');
+
+    // 測試 kanban.js 全域 keydown：IME Escape 與上層彈窗開啟時阻擋 Cmd+Enter / 單鍵穿透
+    const kanbanSource322 = fs.readFileSync(path.join(__dirname, '../src/public/modules/kanban.js'), 'utf8');
+    assert(kanbanSource322.includes('if (e.isComposing || e.keyCode === 229) return;'), 'kanban.js Escape 退棧必須檢查 IME 組字狀態');
+    let keydownHandler = null;
+    let submitClicked = false;
+    let modalOpened = false;
+    let escCloseCalled = false;
+    const kanbanGuardCtx = vm.createContext({
+      window: {
+        addEventListener: (ev, fn) => { if (ev === 'keydown') keydownHandler = fn; },
+        closeCreatePrModal: () => { escCloseCalled = true; }
+      },
+      document: {
+        activeElement: { tagName: 'DIV' },
+        getElementById: (id) => {
+          if (id === 'createPrModal' || id === 'taskModal') return { classList: { contains: () => false } };
+          if (id === 'btnSubmitTask') return { click: () => { submitClicked = true; } };
+          return null;
+        }
+      },
+      openModal: () => { modalOpened = true; },
+      closeModal: () => {},
+      closeSettingsModal: () => {},
+      closeProjectModal: () => {},
+      closeHelpModal: () => {},
+      closeArchiveModal: () => {},
+      closeSidebar: () => {},
+      closeEnginePopover: () => {},
+      toggleSidebar: () => { modalOpened = true; },
+      KANBAN_STATUSES: ['todo', 'in_progress', 'review', 'done']
+    });
+    const listenerStart = kanbanSource322.indexOf("window.addEventListener('keydown', (e) => {");
+    const listenerEnd = kanbanSource322.indexOf('function initSortable()', listenerStart);
+    assert(listenerStart !== -1 && listenerEnd !== -1, '必須找到 kanban.js 全域 keydown 監聽器');
+    vm.runInContext(kanbanSource322.slice(listenerStart, listenerEnd), kanbanGuardCtx);
+    assert(typeof keydownHandler === 'function');
+
+    keydownHandler({ key: 'Escape', isComposing: true, keyCode: 229, preventDefault: () => {} });
+    assert.strictEqual(escCloseCalled, false, 'IME 組字期間按 Escape 不可關閉 #createPrModal');
+
+    keydownHandler({ key: 'Enter', metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, preventDefault: () => {} });
+    assert.strictEqual(submitClicked, false, '開啟 #createPrModal 時按 Cmd+Enter 不可穿透觸發背景 #btnSubmitTask');
+
+    keydownHandler({ key: 'n', metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, preventDefault: () => {} });
+    assert.strictEqual(modalOpened, false, '開啟 #createPrModal 時按單鍵 n 不可穿透觸發新增任務');
+
+    console.log('  ✅ TASK-322: 新 todo 不誤拉舊日誌與 PR 彈窗按鍵／遮罩防誤關測試通過');
+  }
+
   console.log('🎉 所有前端核心互動邏輯與防禦機制測試通過！\n');
 })().catch(err => {
   console.error(err);

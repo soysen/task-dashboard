@@ -933,8 +933,34 @@ function openCreatePrModal(projectId, sourceBranch, targetBranch, options = {}) 
       </div>
     </div>
   `;
-  modalEl.addEventListener("click", closeCreatePrModal);
+  // 僅當 mousedown 與 click 皆落於遮罩本體時才關閉，避免於輸入框拖曳選字至彈窗外放開時誤關
+  let mouseDownOnBackdrop = false;
+  modalEl.addEventListener("mousedown", (e) => {
+    mouseDownOnBackdrop = Boolean(e && e.target === modalEl);
+  });
+  modalEl.addEventListener("click", (e) => {
+    const isDirectBackdropClick = !e || e.target === modalEl;
+    const shouldClose = isDirectBackdropClick && (!e || e.type !== "click" || mouseDownOnBackdrop);
+    mouseDownOnBackdrop = false;
+    if (shouldClose) closeCreatePrModal();
+  });
+  // 隔離彈窗內一般 Enter / 換行與 IME 組字按鍵，避免誤觸背景表單或關閉彈窗
+  modalEl.addEventListener("keydown", (e) => {
+    if (!e) return;
+    if (e.isComposing || e.keyCode === 229) {
+      e.stopPropagation();
+      return;
+    }
+    if (e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.stopPropagation();
+    }
+  });
   document.body.appendChild(modalEl);
+  // 自動聚焦 PR 標題欄位，避免焦點停留在背景按鈕或看板卡片上誤觸鍵盤事件
+  const titleInput = typeof modalEl.querySelector === "function"
+    ? modalEl.querySelector("#prTitleInput")
+    : document.getElementById("prTitleInput");
+  if (titleInput && typeof titleInput.focus === "function") titleInput.focus();
   renderContextualHeaderActions();
   if (window.lucide) window.lucide.createIcons();
 }

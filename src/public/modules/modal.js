@@ -896,21 +896,31 @@ import { getEffectiveDispatchMode, renderLiveAssigneeSelect, refreshLiveAgents }
           logVisual.innerText = task.executionLog;
           renderExecutionReport(task);
         } else {
-          fetch(`/api/tasks/${encodeURIComponent(task.id)}/log?t=${Date.now()}`)
-            .then(res => res.ok ? res.text() : '')
-            .then(logText => {
-              if (logText && logText.trim() && currentModalEditingTask && currentModalEditingTask.id === task.id) {
-                task.executionLog = logText;
-                logBox.classList.remove('hidden');
-                logVisual.innerText = logText;
-                renderExecutionReport(task);
-              } else if (!task.executionLog) {
-                logBox.classList.add('hidden');
-              }
-            })
-            .catch(() => {
-              if (!task.executionLog) logBox.classList.add('hidden');
-            });
+          const hasPriorTodoHistory = Boolean(
+            String(task.feedback || '').trim() ||
+            String(task.executionPlan || '').trim() ||
+            Number(task.fixRoundCount || 0) > 0 ||
+            (Array.isArray(task.clarificationHistory) && task.clarificationHistory.length > 0)
+          );
+          if (task.status === 'todo' && !hasPriorTodoHistory) {
+            logBox.classList.add('hidden');
+          } else {
+            fetch(`/api/tasks/${encodeURIComponent(task.id)}/log?t=${Date.now()}`)
+              .then(res => res.ok ? res.text() : '')
+              .then(logText => {
+                if (logText && logText.trim() && currentModalEditingTask && currentModalEditingTask.id === task.id) {
+                  task.executionLog = logText;
+                  logBox.classList.remove('hidden');
+                  logVisual.innerText = logText;
+                  renderExecutionReport(task);
+                } else if (!task.executionLog) {
+                  logBox.classList.add('hidden');
+                }
+              })
+              .catch(() => {
+                if (!task.executionLog) logBox.classList.add('hidden');
+              });
+          }
         }
 
         // 右欄：Git Diff 檢視器 (僅審核/已完成/封存狀態呈現；預設僅顯示第一個選中檔案)

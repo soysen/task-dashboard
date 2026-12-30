@@ -547,6 +547,7 @@ import {
       //    z-[95] createBranchPopover -> z-[90] commitModal -> z-[85] createPrModal / mergeBranchModal / gitSyncConflictModal
       //    -> z-[80] taskActionConfirmModal -> z-[70] taskModal -> 其它一般彈窗
       if (e.key === 'Escape') {
+        if (e.isComposing || e.keyCode === 229) return;
         const createBranchPopover = document.getElementById('createBranchPopover');
         if (createBranchPopover && !createBranchPopover.classList.contains('hidden')) {
           if (typeof closeCreateBranchPopover === 'function') closeCreateBranchPopover();
@@ -608,7 +609,19 @@ import {
         return;
       }
 
-      // 2. 判斷是否有 Task Modal 開啟中
+      // 2. 判斷是否有 Task Modal 開啟中 (若上層彈窗開啟則阻擋組合鍵與單鍵穿透)
+      const hasTopOverlayOpen = [
+        'createBranchPopover',
+        'commitModal',
+        'createPrModal',
+        'mergeBranchModal',
+        'gitSyncConflictModal',
+        'taskActionConfirmModal'
+      ].some(id => {
+        const el = document.getElementById(id);
+        return el && !el.classList.contains('hidden');
+      });
+      if (hasTopOverlayOpen) return;
       const taskModal = document.getElementById('taskModal');
       const isTaskModalOpen = taskModal && !taskModal.classList.contains('hidden');
 

@@ -517,6 +517,44 @@ function getLogsDir() {
   return dir;
 }
 
+function getTaskLogFilePath(taskId) {
+  const safeId = path.basename(String(taskId || '').trim());
+  if (!safeId) return '';
+  return path.join(getLogsDir(), `${safeId}.log`);
+}
+
+/**
+ * 讀取任務對應的外部日誌檔，但排除：
+ * 1. 檔案 mtime 早於任務 createdAt（代表上一筆已刪除／放棄之同名 ID 殘留日誌）
+ * 2. 全新待處理 (todo) 且無任何既有執行／回饋／計劃／問答歷史的任務
+ */
+function readTaskLogIfFresh(task, options = {}) {
+  if (!task || !task.id) return '';
+  const logFile = getTaskLogFilePath(task.id);
+  if (!logFile || !fs.existsSync(logFile)) return '';
+  try {
+    const createdMs = task.createdAt ? Date.parse(task.createdAt) : NaN;
+    if (Number.isFinite(createdMs)) {
+      const stat = fs.statSync(logFile);
+      if (stat.mtimeMs < createdMs) {
+        return '';
+      }
+    }
+    if (!options.allowTodoWithoutHistory && task.status === 'todo' && !String(task.executionLog || '').trim()) {
+      const hasPriorHistory = Boolean(
+        String(task.feedback || '').trim() ||
+        String(task.executionPlan || '').trim() ||
+        Number(task.fixRoundCount || 0) > 0 ||
+        (Array.isArray(task.clarificationHistory) && task.clarificationHistory.length > 0)
+      );
+      if (!hasPriorHistory) return '';
+    }
+    return fs.readFileSync(logFile, 'utf8');
+  } catch (e) {
+    return '';
+  }
+}
+
 // 輔助函式：更新任務的 conversationId
 function updateTaskConversationId(taskId, conversationId) {
   if (!conversationId || typeof conversationId !== 'string') return;
@@ -2962,10 +3000,7 @@ function runNativeFolderPicker(promptText, callback) {
 
           let executionLog = t.executionLog || '';
           if (!executionLog) {
-            const logFile = path.join(getLogsDir(), `${t.id}.log`);
-            if (fs.existsSync(logFile)) {
-              try { executionLog = fs.readFileSync(logFile, 'utf8'); } catch (e) {}
-            }
+            executionLog = readTaskLogIfFresh(t);
           }
           if (executionLog && (executionLog.includes('未提供前置檢閱細節') || executionLog.includes('未提供實作步驟細節'))) {
             executionLog = formatStructuredExecutionLog(executionLog, { task: t, sliceInfo, projPath });
@@ -3196,10 +3231,7 @@ function runNativeFolderPicker(promptText, callback) {
     }
     let executionLog = task.executionLog || '';
     if (!executionLog) {
-      const logFile = path.join(getLogsDir(), `${task.id}.log`);
-      if (fs.existsSync(logFile)) {
-        try { executionLog = fs.readFileSync(logFile, 'utf8'); } catch (e) {}
-      }
+      executionLog = readTaskLogIfFresh(task);
     }
     if (executionLog && (executionLog.includes('未提供前置檢閱細節') || executionLog.includes('未提供實作步驟細節'))) {
       const sliceInfo = scanProjectWorklogAndPlan(projPath, task.id);
@@ -3232,6 +3264,11 @@ function runNativeFolderPicker(promptText, callback) {
         });
         const tasks = readTasks();
         const newId = getNextTaskId(tasks);
+        // 防禦性清理同名殘留日誌檔，避免新開立任務誤讀舊任務內容
+        const staleLogFile = getTaskLogFilePath(newId);
+        if (staleLogFile && fs.existsSync(staleLogFile)) {
+          try { fs.unlinkSync(staleLogFile); } catch (e) {}
+        }
         const targetBranch = typeof data.targetBranch === 'string'
           ? data.targetBranch.trim()
           : (typeof data.baseBranch === 'string' ? data.baseBranch.trim() : '');
@@ -3974,8 +4011,20 @@ function runNativeFolderPicker(promptText, callback) {
   // 取得任務執行實體日誌 (即時日誌檢視)
   if (pathname.match(/^\/api\/tasks\/([^/]+)\/log$/) && req.method === 'GET') {
     const taskId = decodeURIComponent(pathname.split('/')[3] || '').trim();
-    const logFile = path.join(getLogsDir(), `${taskId}.log`);
-    if (fs.existsSync(logFile)) {
+    const task = readTasks().find(t => t.id === taskId) || readArchivedTasks().find(t => t.id === taskId);
+    const logFile = getTaskLogFilePath(taskId);
+    if (logFile && fs.existsSync(logFile)) {
+      if (task) {
+        const content = readTaskLogIfFresh(task);
+        if (content) {
+          res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end(content);
+          return;
+        }
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Log not found for ' + taskId }));
+        return;
+      }
       const content = fs.readFileSync(logFile, 'utf8');
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end(content);
@@ -5320,6 +5369,12 @@ function runNativeFolderPicker(promptText, callback) {
             const df = path.join(resolveDataDir(), targetTask.diffPath);
             if (fs.existsSync(df)) fs.unlinkSync(df);
           } catch (e) {}
+        }
+
+        // 一併清理對應日誌檔，防止放棄／刪除任務留下孤兒日誌污染後續任務
+        const deleteLogFile = getTaskLogFilePath(taskId);
+        if (deleteLogFile && fs.existsSync(deleteLogFile)) {
+          try { fs.unlinkSync(deleteLogFile); } catch (e) {}
         }
 
         res.writeHead(200, { 'Content-Type': 'application/json' });

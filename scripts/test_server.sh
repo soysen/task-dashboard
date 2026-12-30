@@ -2748,6 +2748,109 @@ const { checkoutProjectBranch } = require(path.join(projectDir, "src/server/serv
 })();
 ' "$TEST_PORT"
 
+echo "  [8.9/9] 測試 TASK-322 孤兒日誌清理、ID 避讓與過期日誌隔離 ..."
+node -e '
+const assert = require("assert");
+const fs = require("fs");
+const path = require("path");
+const http = require("http");
+
+const base = `http://localhost:${process.argv[1]}`;
+const dataDir = process.argv[2];
+const logsDir = path.join(dataDir, "logs");
+
+function reqJson(method, urlPath, body) {
+  return new Promise((resolve, reject) => {
+    const payload = body ? JSON.stringify(body) : null;
+    const req = http.request(`${base}${urlPath}`, {
+      method,
+      headers: payload ? { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) } : {}
+    }, res => {
+      let d = "";
+      res.on("data", c => d += c);
+      res.on("end", () => {
+        let json = null;
+        try { json = JSON.parse(d); } catch (_) {}
+        resolve({ status: res.statusCode, text: d, json });
+      });
+    });
+    req.on("error", reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+(async () => {
+  fs.mkdirSync(logsDir, { recursive: true });
+  const createdIds = [];
+  const orphanNum = 980;
+  const orphanId = `TASK-${orphanNum}`;
+  const orphanLogPath = path.join(logsDir, `${orphanId}.log`);
+
+  try {
+    // 1. 孤兒 log 檔應使 getNextTaskId() 跳過 TASK-980，避免重用已放棄任務編號
+    fs.writeFileSync(orphanLogPath, "STALE_ORPHAN_LOG_FROM_ABANDONED_TASK", "utf8");
+    const c1 = await reqJson("POST", "/api/tasks", { title: "TASK-322 ID避讓測試", status: "todo", project: "task-dashboard" });
+    assert.strictEqual(c1.status, 201, "建立任務應回傳 201");
+    createdIds.push(c1.json.id);
+    const num1 = parseInt(String(c1.json.id).match(/\d+/)[0], 10);
+    assert(num1 > orphanNum, `新建任務 ID (${c1.json.id}) 必須大於殘留孤兒日誌 ID (${orphanId})`);
+
+    // 2. DELETE /api/tasks/:id 應一併清除對應 log 檔
+    const t1LogPath = path.join(logsDir, `${c1.json.id}.log`);
+    fs.writeFileSync(t1LogPath, "LOG_TO_BE_DELETED", "utf8");
+    const delRes = await reqJson("DELETE", `/api/tasks/${encodeURIComponent(c1.json.id)}`);
+    assert.strictEqual(delRes.status, 200, "DELETE 任務應回傳 200");
+    assert(!fs.existsSync(t1LogPath), "DELETE /api/tasks/:id 必須一併刪除對應 logs/<id>.log");
+    createdIds.pop();
+
+    // 3. 模擬 mtime 早於 createdAt 的舊殘留日誌，確認 GET /api/tasks、/:id、/:id/log 皆不會回填污染
+    const c2 = await reqJson("POST", "/api/tasks", { title: "TASK-322 過期日誌隔離測試", status: "todo", project: "task-dashboard" });
+    assert.strictEqual(c2.status, 201);
+    createdIds.push(c2.json.id);
+    const t2LogPath = path.join(logsDir, `${c2.json.id}.log`);
+    fs.writeFileSync(t2LogPath, "OLD_ABANDONED_TASK_CONTENT", "utf8");
+    const oldDate = new Date(Date.parse(c2.json.createdAt) - 60000);
+    fs.utimesSync(t2LogPath, oldDate, oldDate);
+
+    const listRes = await reqJson("GET", "/api/tasks");
+    assert.strictEqual(listRes.status, 200);
+    const inList = listRes.json.find(t => t.id === c2.json.id);
+    assert(inList, "應於清單中找到測試任務");
+    assert.strictEqual(inList.executionLog || "", "", "GET /api/tasks 不得回填早於 createdAt 的舊日誌");
+
+    const detailRes = await reqJson("GET", `/api/tasks/${encodeURIComponent(c2.json.id)}`);
+    assert.strictEqual(detailRes.status, 200);
+    assert.strictEqual(detailRes.json.executionLog || "", "", "GET /api/tasks/:id 不得回填早於 createdAt 的舊日誌");
+
+    const logRes = await reqJson("GET", `/api/tasks/${encodeURIComponent(c2.json.id)}/log`);
+    assert.strictEqual(logRes.status, 404, "GET /api/tasks/:id/log 遇過期舊日誌應回傳 404");
+
+    // 4. 全新無歷史 todo 任務，即使日誌 mtime >= createdAt，GET /api/tasks/:id 亦不應主動回填舊日誌
+    const freshDate = new Date(Date.parse(c2.json.createdAt) + 5000);
+    fs.utimesSync(t2LogPath, freshDate, freshDate);
+    const freshTodoDetail = await reqJson("GET", `/api/tasks/${encodeURIComponent(c2.json.id)}`);
+    assert.strictEqual(freshTodoDetail.json.executionLog || "", "", "無任何歷史紀錄的全新 todo 任務不應自動回填外部 log");
+
+    // 5. 具回饋歷史之 todo 任務（退回重做）且 log mtime >= createdAt 時，應正常讀取日誌
+    const updRes = await reqJson("PUT", `/api/tasks/${encodeURIComponent(c2.json.id)}`, { feedback: "退回補充修正" });
+    assert.strictEqual(updRes.status, 200);
+    const retriedDetail = await reqJson("GET", `/api/tasks/${encodeURIComponent(c2.json.id)}`);
+    assert(retriedDetail.json.executionLog.includes("OLD_ABANDONED_TASK_CONTENT"), "退回重做且具新鮮日誌之 todo 任務應保留讀取能力");
+
+    console.log("    ✅ TASK-322 孤兒日誌清理、ID 避讓與過期日誌隔離測試通過");
+  } finally {
+    try { if (fs.existsSync(orphanLogPath)) fs.unlinkSync(orphanLogPath); } catch (_) {}
+    for (const id of createdIds) {
+      try { await reqJson("DELETE", `/api/tasks/${encodeURIComponent(id)}`); } catch (_) {}
+    }
+  }
+})().catch(err => {
+  console.error("    ❌ TASK-322 測試失敗:", err);
+  process.exit(1);
+});
+' "$TEST_PORT" "$TEST_DATA_DIR"
+
 echo "  [9/9] 測試 前端核心互動邏輯與狀態防線 ..."
 node "$PROJECT_DIR/scripts/test_ui_behavior.js"
 node "$PROJECT_DIR/scripts/test_confirmation_ux.js"
